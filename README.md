@@ -6,21 +6,60 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 
 ## What It Gives You
 
-* **Zero Runtime Overhead:** Add Sinebar as a lazy, test-only dependency and run your test suite across `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step. Release builds never link it, and offline builds that skip verification never fetch it.
-* **Controlled Fault Injection & Crash-Prefix Verification:** Drive monotonic and wall-clock jumps, step-scoped allocation failures, directional partial stream reads/writes (`FaultReader`, `FaultWriter`), deterministic `std.Io` virtual time (`SimIo` with declarative `HostPolicy` and optional `CrashLog` write-log recording), disk errors, exhaustive un-`fsync`ed crash-prefix and reorder checks (`CrashOracle` with direct recovery callbacks and `SBPP` step adapter), freestanding `canonicalHash`-safe simulated networks with partitions, reorder/drop/duplicate/delay, and per-node `VirtualClock` skew (`SimNetwork`, `NodeClockSkew`, `NetAction`), and hostile float, integer, and UTF-8 inputs from a single deterministic environment.
-* **Exhaustive State Exploration:** Check single-state (`inv_*` / `checkInvariants`) and two-state (`checkTransition`) invariants across reachable value states with exact collision safety, opt-in symmetry reduction (`Model.canonicalize`, `SymId`, `sortCanonicalPool`), `sometimes_*` / `reachable_*` milestone properties, witness corpus synthesis (`record_witness_corpus`, `Model.witnessIsRejected`), deadlocks/livelocks, and `min_depth_reached` coverage floors.
-* **Model DSL & Automatic Shrinking:** Declare states, actions, preconditions, and invariants with `sinebar.verify.model`, then check them with `verify` (BFS), `verifyShadow` (against your implementation), or `verifyWalks` (seeded random sequences). Failures shrink automatically and export as SBTR. See `examples/verify_dsl.zig`.
-* **Typed Effects:** Pass `Clock`, `Net`, `Fs`, and `Rng` as one comptime service bundle (`validateServiceBundle`) and run the same code on the in-memory `TestLayer`. In a Sinebar checkout, `zig build audit-effects -- <absolute-path>` reports direct OS and `std.Io` calls in the given sources. See `examples/effects_service.zig`.
-* **Model-Driven Shadow Testing & Fuzzing:** Step a pure reference model alongside your implementation (`ShadowRunner`) under paired near-limit initialization, verify error-path and OOM rollback parity, certify dual-polarity harnesses with planted-bug liveness proofs and NDJSON verdicts (`verifyHarness`, `verifyFuzzHarness`, `-Dsinebar-report=json`), replay BFS witness corpora (`runCorpus`), audit projection-field sensitivity (`auditSensitivity`), and bridge directly into `std.testing.fuzz` (`fuzzTestOne`). Note: `Sut.init` and `Sut.step` must treat `env.clock` as read-only (`sut_clock_mutation` invariant) and drive clock advances/jumps via `TraceStep.fault_plan`.
-* **Replayable Traces, Offline Conformance & Shrinking:** Shrink long failing traces and action payloads to a fixpoint while preserving the original failure signature (`shrinkTrace`, surfacing `alternate_failures_seen`), decode/validate `.sbtr` traces under checked memory budgets (`decodeTraceWithBudget`, `TraceConformanceChecker` / `checkSteps` / `checkSbtrBytes` for passive offline trace conformance), emit runnable `.zig` regression tests, and format diagnostics via `writeSummary` and `writeJson`.
-* **Cross-Binary Differential Testing:** Compare outputs in-process (`DifferentialOracle` with bit-exact or ULP bounds) or across external oracle binaries over `SBPP` (`SbppDriver` / `SbppChild`, with language-neutral golden wire conformance vectors in `vectors/sbpp_v1.json`) to catch panics, hangs, and silent mismatches.
-* **Declarative Module Contracts & Build Hygiene:** Verify zero-coupling `pub const sinebar_contract = .{ ... };` declarations via `verifyContract` + `addContractAudit` (including `.freestanding` purity compilation), verify static-library C ABI symbol exports, header hygiene, and PIC shared-library linkability via `addCAbiAudit`, enforce zero comments across Zig sources via `addNoCommentsAudit`, and assert wire/bounded layouts at comptime (`assertWireLayout`, `assertCanonicalState`, `assertBoundedType`).
+**Inject faults**
+
+* Jump monotonic and wall clocks on demand.
+* Fail a chosen allocation at a chosen step.
+* Cut stream reads and writes short with `FaultReader` and `FaultWriter`.
+* Run `std.Io` code on virtual time with `SimIo`, and set what the host allows with `HostPolicy`.
+* Check recovery from every write prefix that was never `fsync`ed, then from reordered writes, with `CrashOracle`.
+* Partition, drop, delay, duplicate, and reorder messages with `SimNetwork`.
+* Skew each node's clock with `NodeClockSkew`.
+* Feed hostile floats, integers, and UTF-8 from `poisons`.
+
+**Explore states**
+
+* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. The search is exhaustive only when it completes within its depth and state limits.
+* Check each step against the one before it with `checkTransition`.
+* Find deadlocks and livelocks.
+* Prove that milestones happen with `sometimes_*` and `reachable_*` properties.
+* Merge symmetric states with `Model.canonicalize`.
+* Fail a search that stops too shallow by setting `min_depth_reached`.
+* Write a model as states, actions, and invariants with `sinebar.verify.model` ([example](examples/verify_dsl.zig)).
+
+**Test your implementation**
+
+* Step a reference model beside your code with `ShadowRunner`.
+* Prove that a harness catches a planted bug with `verifyHarness`.
+* Replay saved model states against your code with `runCorpus`.
+* Find state fields that your comparison ignores with `auditSensitivity`.
+* Connect a model to `std.testing.fuzz` with `fuzzTestOne`.
+* Pass `Clock`, `Net`, `Fs`, and `Rng` as one checked bundle and run it in memory ([example](examples/effects_service.zig)).
+* List direct OS and `std.Io` calls with `zig build audit-effects -- <absolute-path>` in a Sinebar checkout.
+
+In a shadow test, `Sut.init` and `Sut.step` must only read `env.clock`. Move time through `TraceStep.fault_plan`.
+
+**Shrink and replay failures**
+
+* Shrink a failing trace while keeping the same failure signature with `shrinkTrace`.
+* Save a trace as a versioned `.sbtr` file or a runnable `.zig` test.
+* Limit the memory used to decode a trace with `decodeTraceWithBudget`.
+* Check recorded traces offline with `TraceConformanceChecker`.
+
+**Compare and audit builds**
+
+* Compare two implementations bit for bit, or within a ULP bound, with `DifferentialOracle`.
+* Compare against another program over the `SBPP` protocol with `SbppDriver` ([wire vectors](vectors/sbpp_v1.json)).
+* Test in `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step.
+* Check module contracts, C ABI exports, and comment rules from your own build.
+* Assert wire and memory layouts at comptime with `assertWireLayout`.
+* Keep Sinebar out of release builds by adding it as a lazy, test-only dependency.
 
 ## Quick Start
 
-Status: `v0.2.0` · Minimum toolchain: **Zig 0.17.1+** · Zero external dependencies.
+Status: `v0.2.0`. Minimum toolchain: **Zig 0.17.1+**. Zero external dependencies.
 
-When working in a local clone of this repository (`.githooks/` applies to clones only and is not needed when consuming Sinebar as a dependency):
+In a clone of this repository:
 
 ```bash
 git config core.hooksPath .githooks
@@ -30,25 +69,17 @@ zig build test
 zig build audit
 ```
 
-`test-fast` compiles Debug only. To run fewer tests, add `-Dtest-filter=<text>` with part of a real test name, for example `zig build test-fast -Dtest-filter=canonicalHash`. A filter that matches no test fails. The option also works with `test-<module>`. `audit` runs the cheap repository checks first (`check-rules`), then the Debug legs, and compiles ReleaseSafe and ReleaseFast only after Debug passes. `check-32bit` compiles the pure modules for x86 freestanding and every unit test for x86 Linux without running them.
+`test-fast` compiles Debug only. Add `-Dtest-filter=<text>` to it, or to a `test-<module>` step, to run matching tests. A filter that matches nothing fails. `audit` compiles ReleaseSafe and ReleaseFast only after the cheap checks and Debug pass.
 
 ## Lazy Dependency Integration (Zig 0.17.1+)
 
-Add Sinebar to your `build.zig.zon` with `.lazy = true` pinned to a commit or release tag:
+Fetch a pinned commit or tag once:
 
-```zig
-.dependencies = .{
-    .sinebar = .{
-        .url = "git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>",
-        .hash = "<zig-package-hash>",
-        .lazy = true,
-    },
-},
+```bash
+zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>
 ```
 
-Populate `.hash` once with `zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>`, then add `.lazy = true` to the generated `build.zig.zon` entry. With a pinned `.hash` and `.lazy = true`, subsequent cold-cache builds defer downloading Sinebar until the audit step is enabled. Keep any local `zig-pkg/` unpack directory untracked in `.gitignore`.
-
-In Zig `0.17.1`, `b.dependencyLazy("sinebar", .{})` returns `error{LazyDependencyNeeded}!*std.Build.Dependency` (convenient with `try` inside `pub fn build(b: *std.Build) !void`), while `b.lazyDependency("sinebar", .{})` is a convenience wrapper returning `?*std.Build.Dependency` (`null` until Zig fetches the lazy package). Either form keeps normal builds completely offline when the audit option is off:
+Then add `.lazy = true` to the generated `build.zig.zon` entry, and keep any `zig-pkg/` directory out of git. Builds that leave the audit option off never download Sinebar:
 
 ```zig
 pub fn build(b: *std.Build) !void {
@@ -83,23 +114,23 @@ pub fn build(b: *std.Build) !void {
 }
 ```
 
-Run it with `zig build audit -Denable-audit=true`.
+Run it with `zig build audit -Denable-audit=true`. `b.lazyDependency` also works and returns null until Zig fetches the package.
 
 ### `addAuditMatrix`, `addContractAudit`, `addCAbiAudit` & `addNoCommentsAudit`
 
-* **Unpinned `.optimize` / `.target` for static `imports`:** Modules passed in `.imports` (and their transitive imports) must leave `.optimize` unset (and `.target` unset when `.cross_targets` is non-empty) so each matrix leg inherits its own optimization mode and target.
-* **Dependencies that pin `.optimize` / `.target`:** If an imported dependency pins `.optimize` or `.target` (for example `b.dependency("foo", .{ .target = target, .optimize = optimize })`), pass a `.make_imports` factory callback instead so `addAuditMatrix` builds fresh per-leg imports for each `(target, optimize)` pair.
-* **Per-leg customization:** Use `.configure_module` to attach C libraries, system libraries, or `addOptions` per leg while keeping `sinebar` imports inside `.imports` / `.make_imports`.
-* **Smoke vs. deep budgets:** `addAuditMatrix` injects the `"sinebar_audit_options"` module with the configured `.profile` (`.smoke` or `.deep`). Inside tests, call `sinebar.activeAuditProfile()` (and `.defaultIterationBudget()`, returning `256` for `.smoke` and `4096` for `.deep`) to scale fuzz or simulation iteration budgets automatically.
-* **Debug first:** Optimized native legs, including helper binaries built by `.configure_module`, start only after the Debug leg passes. Use `.prerequisites` to run your own cheap checks before every leg, including Debug, and `.debug_gate` to hold optimized legs behind a step shared by several matrices.
-* **Fast lane (`addFastTest`):** Builds one Debug test binary from `.root_source_file`. Every entry in `.filters` must match at least one test.
-* **Contract freestanding purity (`addAttestedContractAudit`):** Pass pure modules in `.freestanding_modules` to compile-check their full container graph against `.freestanding` targets. The function returns a generated module that exists only after every one of those compiles succeeds. Import it in your tests as `freestanding_attestation` and call `sinebar.verifyAttestedContract(Module, Driver, @import("freestanding_attestation"), allocator, .{})`. A module that was not compiled yields `error.FreestandingNotAttested`. `addContractAudit` runs the same compiles without returning the module. `verifyContract` with a hand-set `.freestanding_verified = true` still works, but the report then has `freestanding_attested = false`. Set `.freestanding_targets = &sinebar_build.default_32bit_freestanding_targets` to check a 32-bit target.
-* **Static-lib C ABI & PIC linkability (`addCAbiAudit`):** Pass a static library (`*std.Build.Step.Compile`), its exported `.symbols`, and an optional `.header` to enforce `.pic = true` at configure time, verify every listed symbol is defined in the emitted static archive's symbol table, compile a strict C11 probe (`-std=c11 -Wall -Wextra -Werror`) against the original header (checking header self-containment and missing/misspelled declarations), compare the header's prototypes and struct layouts with the Zig exports, reject exports missing from `.symbols`, and link every archive member into a `.dynamic` shared library (with ELF undefined-symbol rejection) to catch missing `comptime` references and non-PIC relocations across host and cross targets. List intentional extra exports in `.allowed_unlisted_exports`. List functions whose types cannot be compared in `.unverified_signatures`, or turn the comparison off with `.compare_signatures = false`. If two public declarations share an exported name but have different C types, the audit reports the name as ambiguous. The comparison applies preprocessor and include-path flags from `.c_flags` (`-D`, `-U`, `-include`, `-I`, and similar). It cannot apply flags that change type layouts, such as `-fshort-enums`, and fails if you pass one.
-* **Zero-comments enforcement (`addNoCommentsAudit`):** Pass directories or `.zig` files in `.paths` to fail `audit` if any `.zig` file contains `//`, `///`, or `//!` comments (slashes inside string literals are ignored). One run lists every violation with its file and line. To permit some comments, set `.allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true }`: `// SAFETY: reason` with the comment lines directly below it, doc comments, and `// zig fmt: off` / `// zig fmt: on`.
+* **Imports:** Leave `.optimize` unset on modules in `.imports`, and `.target` too when `.cross_targets` is set, so each leg can choose its own. If a dependency pins either one, build it per leg with `.make_imports`.
+* **Per-leg setup:** Attach C libraries or options with `.configure_module`. Keep `sinebar` in `.imports` or `.make_imports`.
+* **Budgets:** `.profile` is `.smoke` or `.deep`. Read it in tests with `sinebar.activeAuditProfile().defaultIterationBudget()`, which returns 256 or 4096.
+* **Order:** Optimized native legs wait for Debug. Use `.prerequisites` to run checks before every leg, and `.debug_gate` to share one gate between matrices.
+* **`addFastTest`:** Builds one Debug test binary. Every entry in `.filters` must match a test.
+* **`addContractAudit`:** Compiles `.freestanding_modules` for freestanding targets. For 32-bit, set `.freestanding_targets = &sinebar_build.default_32bit_freestanding_targets`.
+* **`addAttestedContractAudit`:** Does the same and returns a module that proves it. Import it as `freestanding_attestation` and pass it to `sinebar.verifyAttestedContract`. A module that was not compiled gives `error.FreestandingNotAttested`.
+* **`addCAbiAudit`:** Checks a static library's `.symbols` and shared-library linking. Prototype and struct layout checks against the C header run only when `.header` is non-null. List intentional extras in `.allowed_unlisted_exports` and functions whose signatures it cannot compare in `.unverified_signatures`. It rejects `.c_flags` that change type layouts, such as `-fshort-enums`.
+* **`addNoCommentsAudit`:** Fails on any Zig comment in `.paths`. Permit some with `.allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true }`.
 
 ## Running one scenario and replaying its file
 
-`sinebar.scenario.shadowScenario` and `bfsScenario` give a model check a name. Collect them in a `pub const scenarios` array and build a runner with `addScenarioRunner`. In this repository the scenarios live in `examples/protocol_framing.zig`:
+Name a model check with `sinebar.scenario.shadowScenario` or `bfsScenario`, collect them in `pub const scenarios`, and build a runner with `addScenarioRunner`. This repository's scenarios are in [protocol_framing.zig](examples/protocol_framing.zig):
 
 ```bash
 zig build scenario -- --list
@@ -107,17 +138,13 @@ zig build scenario -- --test http1/content-length/wraps --out /tmp/wraps.json
 zig build scenario -- --replay /tmp/wraps.json
 ```
 
-`--test` takes the exact name and runs only that scenario. It also accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes: `0` no failure, or the replay matched; `2` bad arguments or an unreadable file; `3` counterexample found; `4` the replay did not match. `zig build` itself reports any nonzero code as a failed step. Run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario` to get the code directly.
+`--test` takes an exact name, and accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes are `0` for no failure or a matching replay, `2` for bad arguments or an unreadable file, `3` for a counterexample, and `4` for a replay that did not match. To get the code directly, run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario`.
 
-The replay file (`sinebar.replay.v1`) is JSON with the scenario name, seed, configuration, failure signature, failing step, and shrunk trace. A replay is `verbatim` only if running the trace again reproduces the file byte for byte. The runner checks this before it saves a file.
-
-`"minimality":"minimal"` means that the shrinker finished: none of the removals or simplifications it tries keeps the failure. A shorter trace of a different shape may still exist. `not_minimal` means that the evaluation budget or a search cap stopped it early. The budget counts evaluations rather than time, so results do not depend on the machine.
+A replay must reproduce its JSON file byte for byte. In that file, `minimal` means the shrinker finished, not that no shorter trace exists. `not_minimal` means it hit a limit first.
 
 ## Reading and replaying a failure
 
-`verifyHarness` prints a report to stderr whenever a verdict is `killed` or `inconclusive`, even with no writer configured, unless `emit_report` is false. It contains the seed, the failure signature, the shrunk steps, and the encoded trace.
-
-The JSON verdict (`sinebar.harness_verdict.v2`) carries the same data under `planted_repro` and `clean_repro`, plus the shadow configuration and the action schema hash. Replay it directly:
+`verifyHarness` prints the seed, failure signature, shrunk steps, and encoded trace to stderr for a `killed` or `inconclusive` verdict, unless `emit_report` is false. The JSON verdict holds the same data and can be replayed:
 
 ```zig
 var diag: sinebar.DecodeDiagnostic = undefined;
@@ -128,12 +155,12 @@ const replay = sinebar.replayVerdictJsonWithDiag(Model, Sut, Action, allocator, 
 try std.testing.expect(replay.reproduced);
 ```
 
-`diag` is set only when decoding the trace itself fails. On a schema mismatch it holds the expected and actual schema hashes. `checkSbtrBytes` reports both hashes too.
+`diag` is set only when decoding the trace itself fails.
 
-* **Planted bugs must fail in a step.** A planted SUT that fails in `init` is `inconclusive`. Set `planted_expect_startup_failure` if startup is the planted bug.
-* **Trigger IDs.** Two different bugs can share one failure signature. Define `pub fn failureTriggerId(self: *const Sut) []const u8` to name the cause. Shrinking then sets `trigger_changed` and warns if the shortest trace has a different trigger, including when the original had none. Set `ShrinkConfig.require_same_trigger` to reject such candidates.
-* **Fields that never vary.** The sensitivity audit shows that the comparator notices a changed field. It does not show that your tests exercise that field, so its report is labelled `comparator_coverage` and lists `never_varied_fields`. Set `require_varying_fields` to make such a harness inconclusive.
-* **Child processes.** `ChildRunResult` and `CrossBinaryResult` keep the last 4 KiB of the child's stderr and write it in `writeJson`, so a panic message is part of the result. `DifferentialOracle` and `compareSlices` results have `writeJson` too.
+* **Planted bugs must fail in a step.** Failing in `init` is `inconclusive` unless you set `planted_expect_startup_failure`.
+* **Name the cause.** Two bugs can share a signature. Define `pub fn failureTriggerId(self: *const Sut) []const u8` to tell them apart, and set `ShrinkConfig.require_same_trigger` to stop shrinking from switching bugs.
+* **Watch for fields that never vary.** The sensitivity audit tests the comparator, not your test inputs. Set `require_varying_fields` to make unexercised fields inconclusive.
+* **Read child output.** `ChildRunResult` and `CrossBinaryResult` keep the last 4 KiB of the child's stderr.
 
 ## Injecting transport faults
 
@@ -158,13 +185,13 @@ while (net.poll(now_ns)) |packet| deliver(packet.to, packet.payload.slice());
 const wake_ns = net.nextDeadlineNs();
 ```
 
-* **Decisions:** Each one is an integer function of the layer seed, packet ID, and copy number. Layer seeds come from the root seed, the layer kind, and its position among layers of that kind, so adding a different layer does not change existing decisions. When a stack is the base of another stack, the outer layers are numbered after the inner ones. If you call a layer's `Wrap` directly, give each layer of a kind its own `occurrence`, counting up from 0 at the innermost. Packet IDs must be unique if you call `send` instead of `submit`.
-* **Backpressure:** If a send returns an error, that packet was not accepted, so poll and then retry it. A copy or a held packet that meets a full queue stays in its layer and goes out later. Until then, new sends return the error.
-* **Refused packets:** If the transport refuses a held packet or a copy, `nextDeadlineNs` stops counting that packet, so a deadline loop ends. `net.stalledError()` returns the error, such as `ClockOverflow` or a link that is down. It leaves out `QueueFull` while the transport still has a deadline, because polling then clears it. The packet is kept and retried on each `send` and `poll`. Check `stalledError()` when `nextDeadlineNs()` returns null.
-* **Reordering:** A held packet is released after a number of later packets pass it or when `hold_ns` expires, whichever is first. It becomes ready no earlier than the packets that passed it. Unless the transport refuses it, the release takes effect at that moment even if you poll later. `hold_ns` must be above 0 when `ppm` is.
-* **Traces and scripts:** `net.trace().digest` covers every event, including those evicted from the ring. `net.trace().writeScript(&buffer)` returns the decisions, and `Net.initScripted(.{}, script)` replays them. It returns `error.TraceTruncated` if the ring evicted any event and `error.TraceIncomplete` if a fault layer sits below the recorder, so list `RecordTrace` last. With several recorders, `trace()` picks the innermost. For nested stacks, put the recorder in the inner one, read it with `net.base().trace()`, and give its script to both. `firstDifference` finds where two traces diverge.
-* **Shrinking a script:** A script is a list of `layers.Decision` values, so `minimizeSchedule(layers.Decision, ...)` shrinks it. Call `Net.initScripted(.{}, events)` in `run`.
-* **Your own transport:** Any struct with `Message`, `SendError`, `send`, `poll`, `nextDeadlineNs`, and `note` can be the base. A mismatch is a compile error that names the missing declaration. A send that returns an error must not keep the packet. If a refusal ends at a known time, include that time in `nextDeadlineNs`. A transport that wraps another must also declare `pub const layer_kinds = layers.layerKinds(Inner)`.
+* **Decisions:** Each one depends only on the layer seed, packet ID, and copy number. Packet IDs must be unique if you call `send` instead of `submit`. If you call a layer's `Wrap` directly, number layers of the same kind with `occurrence`, from 0 at the innermost.
+* **Backpressure:** A send that returns an error did not accept the packet. Poll, then retry.
+* **Refused packets:** Check `net.stalledError()` when `nextDeadlineNs()` returns null. It reports a held packet or copy that the transport refused. The packet is kept and retried on each `send` and `poll`.
+* **Reordering:** A held packet goes out after enough later packets pass it or when `hold_ns` expires. `hold_ns` must be above 0 when `ppm` is.
+* **Scripts:** `net.trace().writeScript(&buffer)` saves the decisions and `Net.initScripted(.{}, script)` replays them. List `RecordTrace` last, or you get `error.TraceIncomplete`. A ring that overflowed gives `error.TraceTruncated`. For nested stacks, record in the inner one and give its script to both.
+* **Shrinking:** Pass a script to `minimizeSchedule(layers.Decision, ...)`, and call `Net.initScripted(.{}, events)` in `run`.
+* **Your own transport:** Provide `Message`, `SendError`, `send`, `poll`, `nextDeadlineNs`, and `note`. A send that returns an error must not keep the packet. If a refusal ends at a known time, include it in `nextDeadlineNs`. A wrapper must also declare `pub const layer_kinds = layers.layerKinds(Inner)`.
 
 ## Shrinking a failing fault schedule
 
@@ -188,24 +215,21 @@ defer replayed.deinit(allocator);
 try std.testing.expectEqual(.no_failure, replayed.verdict);
 ```
 
-* `run` must start from fresh state and depend only on the seed and events. The original and final schedules are run again, and a different outcome returns `error.NondeterministicRun`.
+* `run` must start fresh and depend only on the seed and events. Otherwise you may get `error.NondeterministicRun`.
 * `is_minimal` means that removing any single event makes the failure go away. It is false when `max_evaluations` ran out.
-* Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep packet or step IDs fixed while amounts such as delays shrink.
-* The descriptor holds the whole failure signature, and `reproduced` means every field matches, including `trigger_id`.
-* A truncated descriptor, or one whose checksum does not match, is rejected. The checksum catches damaged pastes, not deliberate edits.
-* A descriptor recorded for an event type with different fields is rejected. Types with the same field names and types are interchangeable.
+* Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep IDs fixed while amounts shrink.
+* `reproduced` means every field of the failure signature matches.
+* A damaged descriptor, or one for an event type with different fields, is rejected.
 
 ## Checking cumulative cost
 
-Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the sum of accepted transition costs. Each edge costs one by default. For weighted models, define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Either state parameter may also be passed by value. Declarations with other signatures are ignored and the unit cost applies. Costs must be deterministic and invariant under any symmetry reduction. The sidecar records edges separately from visited keys. Disabled by default, it allocates no cost storage unless a limit is set.
+Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the total cost of any path. Each transition costs one unless you define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. A declaration with another signature is ignored. Costs must be deterministic and the same for symmetric states.
 
-An exact limit is allowed. A finite excess returns `.cost_exceeded` with a widened `max_cost_reached`. A reachable positive-cost cycle returns `.positive_cost_cycle` with a null peak, even if a finite prefix already exceeds the limit. Zero-cost cycles are harmless. The analysis covers the explored graph including accepted edges to the budget frontier. Depth controls discovery, not how often an edge can be traversed. A truncated search cannot certify the unexplored portion. Earlier safety and liveness failures take precedence. The relaxation pass uses O(V + E) storage and O(VE) worst-case time.
+A path over the limit returns `.cost_exceeded`. A reachable cycle with positive cost returns `.positive_cost_cycle`. Safety and liveness failures are reported first. A truncated search says nothing about the part it did not explore. The check uses O(V + E) storage and O(VE) worst-case time.
 
 ## Checking concurrent histories
 
-`LinearizabilityChecker(Spec)` takes a value-state sequential specification with `State`, `Input`, `Output`, and `pub fn step(state: *State, input: Input, output: Output) bool`. Apply the operation to the private state copy and return whether the observed output matches. Keep all mutable state in that value.
-
-Supply completed operations in nondecreasing call order. A response strictly before a call forces that order. Equal timestamps may overlap. Each connected group of overlapping intervals may contain up to 64 operations. The checker can backtrack across gaps if a later observation rules out an earlier ordering.
+`LinearizabilityChecker(Spec)` takes a sequential specification with `State`, `Input`, `Output`, and `pub fn step(state: *State, input: Input, output: Output) bool`. Apply the operation to `state` and return whether the output matches. Keep all mutable state in that value.
 
 ```zig
 const Checker = sinebar.LinearizabilityChecker(Spec);
@@ -213,7 +237,7 @@ var scratch: [history.len]Checker.Frame = undefined;
 const status = Checker.check(initial, &history, &scratch, 100_000);
 ```
 
-For a fixed-size history array, the example supplies one frame per operation. On `.linearizable`, each frame's `chosen` field gives the original operation index in serial order. Only `.not_linearizable` disproves a valid history. Handle `.invalid_history`, `.partition_too_large`, `.insufficient_scratch`, and `.budget_exhausted` separately. The final argument bounds calls to `Spec.step` during potentially exponential search. The checker uses no heap or recursion.
+Supply completed operations in call order, with one scratch frame each. Each connected overlap group may hold up to 64 operations, even if fewer overlap at any instant. The last argument limits calls to `Spec.step`. On `.linearizable`, each frame's `chosen` field gives the serial order. Only `.not_linearizable` disproves a history, so handle the other statuses separately.
 
 ## License
 
