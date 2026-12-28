@@ -565,9 +565,10 @@ pub fn Reorder(comptime capacity: usize) type {
 
                 pub fn poll(self: *Self, now_ns: u64) ?Packet(Message) {
                     self.releaseDue(now_ns) catch {};
-                    const packet = self.inner.poll(now_ns) orelse return null;
+                    const packet = self.inner.poll(now_ns);
+                    if (packet == null and self.blocked == null) return null;
                     self.releaseDue(now_ns) catch {};
-                    return packet;
+                    return packet orelse self.inner.poll(now_ns);
                 }
 
                 pub fn nextDeadlineNs(self: *const Self) ?u64 {
@@ -720,9 +721,10 @@ pub const Duplicate = struct {
 
             pub fn poll(self: *Self, now_ns: u64) ?Packet(Message) {
                 self.sendOwed(now_ns) catch {};
-                const packet = self.inner.poll(now_ns) orelse return null;
+                const packet = self.inner.poll(now_ns);
+                if (packet == null and self.blocked == null) return null;
                 self.sendOwed(now_ns) catch {};
-                return packet;
+                return packet orelse self.inner.poll(now_ns);
             }
 
             pub fn nextDeadlineNs(self: *const Self) ?u64 {
@@ -1431,6 +1433,60 @@ test "an owed copy that the transport refuses is kept without a deadline until t
     try expectDelivery(&net, 9, 0, 1);
     try testing.expectEqual(null, net.stalledError());
     try expectIdle(&net);
+}
+
+test "a held packet and an owed copy go out when a poll only clears the refusal" {
+    const Gate = struct {
+        const Self = @This();
+        pub const Message = u32;
+        pub const SendError = error{QueueFull};
+        const reopen_ns = 10;
+
+        credits: u32,
+        queue: TestQueue = .{},
+
+        pub fn send(self: *Self, now_ns: u64, packet: Packet(u32)) SendError!void {
+            if (self.credits == 0) return error.QueueFull;
+            self.credits -= 1;
+            try self.queue.send(now_ns, packet);
+        }
+
+        pub fn poll(self: *Self, now_ns: u64) ?Packet(u32) {
+            if (self.credits == 0 and now_ns >= reopen_ns) {
+                self.credits = 8;
+                return null;
+            }
+            return self.queue.poll(now_ns);
+        }
+
+        pub fn nextDeadlineNs(self: *const Self) ?u64 {
+            const queue_ns = self.queue.nextDeadlineNs();
+            if (self.credits > 0) return queue_ns;
+            return @min(reopen_ns, queue_ns orelse reopen_ns);
+        }
+
+        pub fn note(self: *Self, event: Event) void {
+            self.queue.note(event);
+        }
+    };
+    const script = [_]Decision{
+        .{ .id = 0, .action = .{ .hold = .{ .hold_ns = 5 } } },
+        .{ .id = 0, .action = .{ .copies = 1 } },
+    };
+    var held = Stack(Gate, .{Reorder(1)}).initScripted(.{ .credits = 0 }, &script);
+    _ = try held.submit(0, 0, 1, 0);
+    try testing.expectEqual(5, held.nextDeadlineNs());
+    try testing.expectEqual(null, held.poll(5));
+    try testing.expectEqual(10, held.nextDeadlineNs());
+    try expectDelivery(&held, 10, 0, 0);
+    try expectIdle(&held);
+
+    var owed = Stack(Gate, .{Duplicate}).initScripted(.{ .credits = 1 }, &script);
+    _ = try owed.submit(0, 0, 1, 0);
+    try expectDelivery(&owed, 0, 0, 0);
+    try testing.expectEqual(10, owed.nextDeadlineNs());
+    try expectDelivery(&owed, 10, 0, 1);
+    try expectIdle(&owed);
 }
 
 test "a deadline loop ends when a held packet can only overflow the clock" {
