@@ -135,6 +135,34 @@ try std.testing.expect(replay.reproduced);
 * **Fields that never vary.** The sensitivity audit shows that the comparator notices a changed field. It does not show that your tests exercise that field, so its report is labelled `comparator_coverage` and lists `never_varied_fields`. Set `require_varying_fields` to make such a harness inconclusive.
 * **Child processes.** `ChildRunResult` and `CrossBinaryResult` keep the last 4 KiB of the child's stderr and write it in `writeJson`, so a panic message is part of the result. `DifferentialOracle` and `compareSlices` results have `writeJson` too.
 
+## Shrinking a failing fault schedule
+
+When a simulation fails for a seed and a list of fault events, `minimizeSchedule` finds a short list that still fails the same way:
+
+```zig
+fn run(sim: *Sim, seed: u64, events: []const sinebar.FaultEvent) !?sinebar.FailureSignature {
+    return sim.runFresh(seed, events);
+}
+
+var result = try sinebar.minimizeSchedule(sinebar.FaultEvent, allocator, seed, events, .{}, &sim, run);
+defer result.deinit(allocator);
+try result.writeReport(writer);
+```
+
+The report ends with a `const descriptor = "sinebar.schedule.v1:...";` line. Paste it into a test:
+
+```zig
+var replayed = try sinebar.replaySchedule(sinebar.FaultEvent, allocator, descriptor, &sim, run);
+defer replayed.deinit(allocator);
+try std.testing.expectEqual(.no_failure, replayed.verdict);
+```
+
+* `run` must start from fresh state and depend only on the seed and events. The original and final schedules are run again, and a different outcome returns `error.NondeterministicRun`.
+* `is_minimal` means that removing any single event makes the failure go away. It is false when `max_evaluations` ran out.
+* Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep packet or step IDs fixed while amounts such as delays shrink.
+* A truncated descriptor, or one whose checksum does not match, is rejected. The checksum catches damaged pastes, not deliberate edits.
+* A descriptor recorded for an event type with different fields is rejected. Types with the same field names and types are interchangeable.
+
 ## Checking cumulative cost
 
 Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the sum of accepted transition costs. Each edge costs one by default. For weighted models, define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Either state parameter may also be passed by value. Declarations with other signatures are ignored and the unit cost applies. Costs must be deterministic and invariant under any symmetry reduction. The sidecar records edges separately from visited keys. Disabled by default, it allocates no cost storage unless a limit is set.
