@@ -18,6 +18,7 @@ pub const conformance = @import("conformance.zig");
 pub const contract = @import("contract.zig");
 pub const effects = @import("effects.zig");
 pub const auto_shrink = @import("auto_shrink.zig");
+pub const schedule = @import("schedule.zig");
 pub const verify = @import("verify.zig");
 pub const replay = @import("replay.zig");
 pub const scenario = @import("scenario.zig");
@@ -114,6 +115,9 @@ pub const FailureSignature = shrink.FailureSignature;
 pub const ShrinkConfig = shrink.ShrinkConfig;
 pub const ShrinkResult = shrink.ShrinkResult;
 pub const shrinkTrace = shrink.shrinkTrace;
+pub const FaultEvent = schedule.FaultEvent;
+pub const minimizeSchedule = schedule.minimize;
+pub const replaySchedule = schedule.replay;
 
 pub const ShadowRunner = shadow.ShadowRunner;
 pub const ShadowConfig = shadow.ShadowConfig;
@@ -249,6 +253,7 @@ test {
     _ = effects;
     _ = @import("effects_tests.zig");
     _ = auto_shrink;
+    _ = schedule;
     _ = verify;
     _ = replay;
     _ = scenario;

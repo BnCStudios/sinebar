@@ -30,6 +30,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-sbpp", .source_path = "src/sbpp_wire.zig" },
     .{ .step_name = "test-conformance", .source_path = "src/conformance.zig" },
     .{ .step_name = "test-contract", .source_path = "src/contract.zig" },
+    .{ .step_name = "test-schedule", .source_path = "src/schedule.zig" },
     .{ .step_name = "test-scenario", .source_path = "src/replay.zig" },
     .{ .step_name = "test-scenario", .source_path = "src/scenario.zig" },
     .{ .step_name = "test-scenario", .source_path = "src/scenario_tests.zig" },

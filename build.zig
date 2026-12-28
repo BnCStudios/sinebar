@@ -1221,6 +1221,7 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-contract", .source_path = "src/contract.zig", .description = "Run unit tests for src/contract.zig" },
     .{ .step_name = "test-effects", .source_path = "src/effects.zig", .description = "Run unit tests for src/effects.zig" },
     .{ .step_name = "test-auto-shrink", .source_path = "src/auto_shrink.zig", .description = "Run unit tests for src/auto_shrink.zig" },
+    .{ .step_name = "test-schedule", .source_path = "src/schedule.zig", .description = "Run unit tests for src/schedule.zig" },
     .{ .step_name = "test-verify", .source_path = "src/verify.zig", .description = "Run unit tests for src/verify.zig" },
     .{ .step_name = "test-scenario", .source_path = "src/scenario.zig", .description = "Run unit tests for src/scenario.zig and src/replay.zig" },
 };
@@ -1802,6 +1803,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "effects", .path = "src/effects.zig", .needs_opts = false },
         .{ .name = "effects_tests", .path = "src/effects_tests.zig", .needs_opts = false },
         .{ .name = "auto_shrink", .path = "src/auto_shrink.zig", .needs_opts = true },
+        .{ .name = "schedule", .path = "src/schedule.zig", .needs_opts = false },
         .{ .name = "verify", .path = "src/verify.zig", .needs_opts = true },
         .{ .name = "verify_tests", .path = "src/verify_tests.zig", .needs_opts = true },
         .{ .name = "replay", .path = "src/replay.zig", .needs_opts = true },
