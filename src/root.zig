@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const env = @import("env.zig");
 pub const fault_stream = @import("fault_stream.zig");
+pub const layers = @import("layers.zig");
 pub const sim_io = @import("sim_io.zig");
 pub const crash_oracle = @import("crash_oracle.zig");
 pub const sim_net = @import("sim_net.zig");
@@ -39,6 +40,10 @@ pub const DiskOpOutcome = env.DiskOpOutcome;
 pub const NearLimitConfig = env.NearLimitConfig;
 pub const FaultReader = env.FaultReader;
 pub const FaultWriter = env.FaultWriter;
+pub const LayerStack = layers.Stack;
+pub const PacketQueue = layers.PacketQueue;
+pub const Packet = layers.Packet;
+pub const Datagram = layers.Datagram;
 pub const HostPolicy = env.HostPolicy;
 pub const HostPolicyCounters = env.HostPolicyCounters;
 pub const isLoopbackIp = env.isLoopbackIp;
@@ -236,6 +241,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = env;
     _ = fault_stream;
+    _ = layers;
     _ = sim_io;
     _ = crash_oracle;
     _ = sim_net;

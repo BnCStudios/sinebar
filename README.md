@@ -135,6 +135,36 @@ try std.testing.expect(replay.reproduced);
 * **Fields that never vary.** The sensitivity audit shows that the comparator notices a changed field. It does not show that your tests exercise that field, so its report is labelled `comparator_coverage` and lists `never_varied_fields`. Set `require_varying_fields` to make such a harness inconclusive.
 * **Child processes.** `ChildRunResult` and `CrossBinaryResult` keep the last 4 KiB of the child's stderr and write it in `writeJson`, so a panic message is part of the result. `DifferentialOracle` and `compareSlices` results have `writeJson` too.
 
+## Injecting transport faults
+
+`sinebar.layers` stacks faults over a packet transport for sans-I/O protocols such as QUIC. List the layers from the sender inward and give each one a config:
+
+```zig
+const layers = sinebar.layers;
+const Net = layers.Stack(layers.PacketQueue(layers.Datagram(1500), 64), .{
+    layers.Latency, layers.DropPackets, layers.Reorder(8), layers.Duplicate, layers.RecordTrace(1024),
+});
+
+var net = try Net.init(.{}, seed, .{
+    .{ .seeded = .{ .fixed_ns = 20_000_000, .jitter_ns = 5_000_000 } },
+    .{ .seeded = .{ .ppm = 10_000 } },
+    .{ .seeded = .{ .ppm = 50_000, .max_after_packets = 3, .hold_ns = 10_000_000 } },
+    .{ .seeded = .{ .ppm = 10_000, .max_copies = 1 } },
+    .{},
+});
+
+_ = try net.submit(now_ns, client, server, try layers.Datagram(1500).fromSlice(bytes));
+while (net.poll(now_ns)) |packet| deliver(packet.to, packet.payload.slice());
+const wake_ns = net.nextDeadlineNs();
+```
+
+* **Decisions:** Each one is an integer function of the layer seed, packet ID, and copy number. Layer seeds come from the root seed, the layer kind, and its position among layers of that kind, so adding a different layer does not change existing decisions. Packet IDs must be unique if you call `send` instead of `submit`.
+* **Backpressure:** If a send returns an error, that packet was not accepted, so poll and then retry it. A copy or a held packet that meets a full queue stays in its layer and goes out later. Until then, new sends return the error.
+* **Reordering:** A held packet is released after a number of later packets pass it or when `hold_ns` expires, whichever is first. It becomes ready no earlier than the packets that passed it.
+* **Traces and scripts:** `net.trace().digest` covers every event, including those evicted from the ring. `net.trace().writeScript(&buffer)` returns the decisions, and `Net.initScripted(.{}, script)` replays them. It fails if the ring evicted any event. `firstDifference` finds where two traces diverge.
+* **Shrinking a script:** A script is a list of `layers.Decision` values, so `minimizeSchedule(layers.Decision, ...)` shrinks it. Call `Net.initScripted(.{}, events)` in `run`.
+* **Your own transport:** Any struct with `Message`, `SendError`, `send`, `poll`, `nextDeadlineNs`, and `note` can be the base. A mismatch is a compile error that names the missing declaration. A send that returns an error must not keep the packet.
+
 ## Shrinking a failing fault schedule
 
 When a simulation fails for a seed and a list of fault events, `minimizeSchedule` finds a short list that still fails the same way:

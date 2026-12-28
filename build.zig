@@ -1205,6 +1205,7 @@ const ModuleTargetSpec = struct {
 const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-env", .source_path = "src/env.zig", .description = "Run unit tests for src/env.zig" },
     .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig", .description = "Run unit tests for src/fault_stream.zig" },
+    .{ .step_name = "test-layers", .source_path = "src/layers.zig", .description = "Run unit tests for src/layers.zig" },
     .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig", .description = "Run unit tests for src/sim_io.zig" },
     .{ .step_name = "test-crash-oracle", .source_path = "src/crash_oracle.zig", .description = "Run unit tests for src/crash_oracle.zig" },
     .{ .step_name = "test-sim-net", .source_path = "src/sim_net.zig", .description = "Run unit tests for src/sim_net.zig" },
@@ -1794,6 +1795,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "conformance", .path = "src/conformance.zig", .needs_opts = false },
         .{ .name = "contract", .path = "src/contract.zig", .needs_opts = false },
         .{ .name = "fault_stream", .path = "src/fault_stream.zig", .needs_opts = false },
+        .{ .name = "layers", .path = "src/layers.zig", .needs_opts = false },
         .{ .name = "shadow", .path = "src/shadow.zig", .needs_opts = true },
         .{ .name = "shadow_detail", .path = "src/shadow_detail.zig", .needs_opts = false },
         .{ .name = "shadow_harness", .path = "src/shadow_harness.zig", .needs_opts = true },
