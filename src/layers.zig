@@ -561,10 +561,13 @@ pub fn Reorder(comptime capacity: usize) type {
 
                 pub fn poll(self: *Self, now_ns: u64) ?Packet(Message) {
                     self.releaseDue(now_ns) catch {};
-                    const packet = self.inner.poll(now_ns);
-                    if (packet == null and self.blocked == null) return null;
-                    self.releaseDue(now_ns) catch {};
-                    return packet orelse self.inner.poll(now_ns);
+                    for (0..2) |_| {
+                        const packet = self.inner.poll(now_ns);
+                        if (packet == null and self.blocked == null) return null;
+                        self.releaseDue(now_ns) catch {};
+                        if (packet != null) return packet;
+                    }
+                    return null;
                 }
 
                 pub fn nextDeadlineNs(self: *const Self) ?u64 {
@@ -717,10 +720,13 @@ pub const Duplicate = struct {
 
             pub fn poll(self: *Self, now_ns: u64) ?Packet(Message) {
                 self.sendOwed(now_ns) catch {};
-                const packet = self.inner.poll(now_ns);
-                if (packet == null and self.blocked == null) return null;
-                self.sendOwed(now_ns) catch {};
-                return packet orelse self.inner.poll(now_ns);
+                for (0..2) |_| {
+                    const packet = self.inner.poll(now_ns);
+                    if (packet == null and self.blocked == null) return null;
+                    self.sendOwed(now_ns) catch {};
+                    if (packet != null) return packet;
+                }
+                return null;
             }
 
             pub fn nextDeadlineNs(self: *const Self) ?u64 {
@@ -1439,6 +1445,7 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
 
         credits: u32,
         reopen_ns: ?u64 = 10,
+        empty_polls_to_reopen: ?u32 = null,
         queue: TestQueue = .{},
 
         pub fn send(self: *Self, now_ns: u64, packet: Packet(u32)) SendError!void {
@@ -1451,6 +1458,12 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
             if (self.credits == 0 and self.reopen_ns != null and now_ns >= self.reopen_ns.?) {
                 self.credits = 8;
                 return null;
+            }
+            if (self.queue.len == 0) {
+                if (self.empty_polls_to_reopen) |*left| {
+                    left.* -|= 1;
+                    if (left.* == 0) self.credits = 8;
+                }
             }
             return self.queue.poll(now_ns);
         }
@@ -1503,6 +1516,22 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
     owed.base().credits = 1;
     try expectDelivery(&owed, 7, 0, 1);
     try testing.expectEqual(null, owed.stalledError());
+
+    held = @TypeOf(held).initScripted(.{ .credits = 0, .reopen_ns = null, .empty_polls_to_reopen = 2 }, &script);
+    _ = try held.submit(0, 0, 1, 0);
+    try testing.expectEqual(null, held.poll(5));
+    try testing.expectEqual(null, held.stalledError());
+    try testing.expectEqual(5, held.nextDeadlineNs());
+    try expectDelivery(&held, 5, 0, 0);
+
+    owed = @TypeOf(owed).initScripted(.{ .credits = 1, .reopen_ns = null, .empty_polls_to_reopen = 2 }, &script);
+    _ = try owed.submit(0, 0, 1, 0);
+    try expectDelivery(&owed, 0, 0, 0);
+    try testing.expectEqual(error.QueueFull, owed.stalledError().?);
+    try testing.expectEqual(null, owed.poll(0));
+    try testing.expectEqual(null, owed.stalledError());
+    try testing.expectEqual(0, owed.nextDeadlineNs());
+    try expectDelivery(&owed, 0, 0, 1);
 }
 
 test "a deadline loop ends when a held packet can only overflow the clock" {

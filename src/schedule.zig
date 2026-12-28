@@ -147,16 +147,20 @@ pub fn Replayed(comptime Event: type) type {
         }
 
         pub fn writeReport(self: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            try writer.print("schedule replay: {s}\nrecorded failure: ", .{@tagName(self.verdict)});
-            try self.recorded.signature.writeJson(writer);
-            if (self.signature) |signature| {
-                try writer.writeAll("\nobserved failure: ");
-                try signature.writeJson(writer);
-            }
-            try writer.writeByte('\n');
+            try writer.print("schedule replay: {s}\n", .{@tagName(self.verdict)});
+            try writeFailure(writer, "recorded", self.recorded.signature);
+            if (self.signature) |signature| try writeFailure(writer, "observed", signature);
             try writeSchedule(Event, writer, self.recorded.seed, self.recorded.events, self.recorded.descriptor);
         }
     };
+}
+
+fn writeFailure(writer: *std.Io.Writer, label: []const u8, signature: shrink.FailureSignature) std.Io.Writer.Error!void {
+    try writer.print("{s} failure: {f}", .{ label, signature });
+    if (signature.failure_kind == .missing_expected_error and signature.error_code.len > 0) {
+        try writer.print(" error={q}", .{signature.error_code});
+    }
+    try writer.writeByte('\n');
 }
 
 fn writeSchedule(
@@ -790,7 +794,7 @@ test "schedule: replay reports reproduced, different failure and no failure" {
     defer out.deinit();
     try other.writeReport(&out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "schedule replay: different_failure\n") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "\"error_code\":\"segfault\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "error=\"segfault\"") != null);
 }
 
 test "schedule: replay tells apart two failures whose 64-bit hashes collide" {
@@ -820,17 +824,23 @@ test "schedule: a replay report shows a difference in any signature field" {
             return .{ .failure_kind = .missing_expected_error, .error_code = error_code, .expected_error_code = "Timeout" };
         }
     };
-    const descriptor = try encodeDescriptor(u8, testing.allocator, 0, Model.run("Closed", 0, &.{}).?, &.{1});
-    defer testing.allocator.free(descriptor);
-    var replayed = try replay(u8, testing.allocator, descriptor, @as([]const u8, "Reset"), Model.run);
-    defer replayed.deinit(testing.allocator);
-    try testing.expectEqual(.different_failure, replayed.verdict);
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try replayed.writeReport(&out.writer);
-    const observed = std.mem.indexOf(u8, out.written(), "\nobserved failure: ").?;
-    try testing.expect(std.mem.indexOf(u8, out.written()[0..observed], "\"error_code\":\"Closed\"") != null);
-    try testing.expect(std.mem.indexOf(u8, out.written()[observed..], "\"error_code\":\"Reset\"") != null);
+    for ([_][2][]const u8{ .{ "Closed", "Reset" }, .{ "\xff", "\xfe" } }) |codes| {
+        const descriptor = try encodeDescriptor(u8, testing.allocator, 0, Model.run(codes[0], 0, &.{}).?, &.{1});
+        defer testing.allocator.free(descriptor);
+        var replayed = try replay(u8, testing.allocator, descriptor, codes[1], Model.run);
+        defer replayed.deinit(testing.allocator);
+        try testing.expectEqual(.different_failure, replayed.verdict);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try replayed.writeReport(&out.writer);
+        var lines = std.mem.splitScalar(u8, out.written(), '\n');
+        _ = lines.first();
+        const recorded = lines.next().?["recorded".len..];
+        const observed = lines.next().?["observed".len..];
+        try testing.expect(std.mem.startsWith(u8, recorded, " failure: kind=missing_expected_error"));
+        try testing.expect(std.mem.startsWith(u8, observed, " failure: kind=missing_expected_error"));
+        try testing.expect(!std.mem.eql(u8, recorded, observed));
+    }
 }
 
 test "schedule: a descriptor keeps every field of the failure signature" {
