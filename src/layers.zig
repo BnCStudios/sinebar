@@ -210,10 +210,6 @@ fn innerStall(inner: anytype) ?@TypeOf(inner.*).SendError {
     return if (@hasDecl(@TypeOf(inner.*), "stalledError")) inner.stalledError() else null;
 }
 
-fn terminalOnly(err: anytype) ?@TypeOf(err) {
-    return if (err == error.QueueFull) null else err;
-}
-
 pub fn PacketQueue(comptime Msg: type, comptime capacity: usize) type {
     comptime {
         if (capacity == 0) @compileError("layers.PacketQueue: capacity must be at least 1");
@@ -580,7 +576,7 @@ pub fn Reorder(comptime capacity: usize) type {
 
                 pub fn stalledError(self: *const Self) ?SendError {
                     if (self.blocked) |err| {
-                        if (terminalOnly(err)) |terminal| return terminal;
+                        if (err != error.QueueFull or self.inner.nextDeadlineNs() == null) return err;
                     }
                     return innerStall(&self.inner);
                 }
@@ -733,7 +729,7 @@ pub const Duplicate = struct {
 
             pub fn stalledError(self: *const Self) ?SendError {
                 if (self.blocked) |err| {
-                    if (terminalOnly(err)) |terminal| return terminal;
+                    if (err != error.QueueFull or self.inner.nextDeadlineNs() == null) return err;
                 }
                 return innerStall(&self.inner);
             }
@@ -1440,9 +1436,9 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
         const Self = @This();
         pub const Message = u32;
         pub const SendError = error{QueueFull};
-        const reopen_ns = 10;
 
         credits: u32,
+        reopen_ns: ?u64 = 10,
         queue: TestQueue = .{},
 
         pub fn send(self: *Self, now_ns: u64, packet: Packet(u32)) SendError!void {
@@ -1452,7 +1448,7 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
         }
 
         pub fn poll(self: *Self, now_ns: u64) ?Packet(u32) {
-            if (self.credits == 0 and now_ns >= reopen_ns) {
+            if (self.credits == 0 and self.reopen_ns != null and now_ns >= self.reopen_ns.?) {
                 self.credits = 8;
                 return null;
             }
@@ -1462,6 +1458,7 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
         pub fn nextDeadlineNs(self: *const Self) ?u64 {
             const queue_ns = self.queue.nextDeadlineNs();
             if (self.credits > 0) return queue_ns;
+            const reopen_ns = self.reopen_ns orelse return queue_ns;
             return @min(reopen_ns, queue_ns orelse reopen_ns);
         }
 
@@ -1485,8 +1482,27 @@ test "a held packet and an owed copy go out when a poll only clears the refusal"
     _ = try owed.submit(0, 0, 1, 0);
     try expectDelivery(&owed, 0, 0, 0);
     try testing.expectEqual(10, owed.nextDeadlineNs());
+    try testing.expectEqual(null, owed.stalledError());
     try expectDelivery(&owed, 10, 0, 1);
     try expectIdle(&owed);
+
+    held = @TypeOf(held).initScripted(.{ .credits = 0, .reopen_ns = null }, &script);
+    _ = try held.submit(0, 0, 1, 0);
+    try testing.expectEqual(null, held.poll(5));
+    try testing.expectEqual(null, held.nextDeadlineNs());
+    try testing.expectEqual(error.QueueFull, held.stalledError().?);
+    held.base().credits = 1;
+    try expectDelivery(&held, 7, 0, 0);
+    try testing.expectEqual(null, held.stalledError());
+
+    owed = @TypeOf(owed).initScripted(.{ .credits = 1, .reopen_ns = null }, &script);
+    _ = try owed.submit(0, 0, 1, 0);
+    try expectDelivery(&owed, 0, 0, 0);
+    try testing.expectEqual(null, owed.nextDeadlineNs());
+    try testing.expectEqual(error.QueueFull, owed.stalledError().?);
+    owed.base().credits = 1;
+    try expectDelivery(&owed, 7, 0, 1);
+    try testing.expectEqual(null, owed.stalledError());
 }
 
 test "a deadline loop ends when a held packet can only overflow the clock" {
