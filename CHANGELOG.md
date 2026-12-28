@@ -6,7 +6,7 @@ All notable changes to Sinebar are documented in this file.
 
 ### Added
 
-* **Fault-schedule minimizer (`src/schedule.zig`):** `minimizeSchedule` shrinks a failing seed and event list to a 1-minimal schedule with the same failure signature, and refuses nondeterministic runs. The result is one checksummed `sinebar.schedule.v1` line that `replaySchedule` runs again, reporting `reproduced`, `different_failure`, or `no_failure`. `FaultEvent` covers drops, reorders, delays, and task choices.
+* **Fault-schedule minimizer (`src/schedule.zig`):** `minimizeSchedule` shrinks a failing seed and event list to a 1-minimal schedule with the same failure signature, and refuses runs it catches giving a different outcome. The result is one checksummed `sinebar.schedule.v1` line that `replaySchedule` runs again, reporting `reproduced`, `different_failure`, or `no_failure`. `FaultEvent` covers drops, reorders, delays, and task choices.
 
 ## [0.2.0] - 2026-12-25
 

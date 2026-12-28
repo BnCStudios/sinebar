@@ -160,7 +160,8 @@ try std.testing.expectEqual(.no_failure, replayed.verdict);
 * `run` must start from fresh state and depend only on the seed and events. The original and final schedules are run again, and a different outcome returns `error.NondeterministicRun`.
 * `is_minimal` means that removing any single event makes the failure go away. It is false when `max_evaluations` ran out.
 * Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep packet or step IDs fixed while amounts such as delays shrink.
-* A truncated or edited descriptor is rejected. So is one recorded for a different event type.
+* A truncated descriptor, or one whose checksum does not match, is rejected. The checksum catches damaged pastes, not deliberate edits.
+* A descriptor recorded for an event type with different fields is rejected. Types with the same field names and types are interchangeable.
 
 ## Checking cumulative cost
 

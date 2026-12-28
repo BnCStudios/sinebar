@@ -185,6 +185,7 @@ fn Probe(comptime Event: type, comptime Context: type, comptime run: anytype) ty
         scratch: []Event,
         runs: usize = 0,
         run_error: ?anyerror = null,
+        baseline: ?shrink.FailureSignature = null,
 
         fn call(self: *Self, events: []const Event) RunError(run)!?shrink.FailureSignature {
             self.runs += 1;
@@ -216,10 +217,18 @@ fn Probe(comptime Event: type, comptime Context: type, comptime run: anytype) ty
                 }
                 event.* = step.action;
             }
-            return self.call(events) catch |err| {
-                self.run_error = err;
-                return error.RunFailed;
-            };
+            const observed = self.call(events) catch |err| return self.stop(err);
+            if (self.baseline) |wanted| {
+                self.baseline = null;
+                const same = if (observed) |signature| signature.eql(wanted) else false;
+                if (!same) return self.stop(error.NondeterministicRun);
+            }
+            return observed;
+        }
+
+        fn stop(self: *Self, err: anyerror) error{RunFailed} {
+            self.run_error = err;
+            return error.RunFailed;
         }
     };
 }
@@ -247,6 +256,7 @@ pub fn minimize(
     defer if (recorded) |*signature| signature.deinitOwned(allocator);
     try probe.confirm(events, recorded, config.confirm_runs);
     const expected = recorded orelse return error.FailureNotReproduced;
+    probe.baseline = expected;
 
     const steps = try allocator.alloc(ScheduleProbe.Step, events.len);
     defer allocator.free(steps);
@@ -578,7 +588,7 @@ test "schedule: a nondeterministic run is refused on the original and on the fin
     const Flaky = struct {
         const steady: shrink.FailureSignature = .{ .failure_kind = .crash };
 
-        mode: enum { stops_failing, changes_failure, starts_failing, only_final },
+        mode: enum { stops_failing, changes_failure, starts_failing, late_trigger, only_final },
         calls: usize = 0,
         single_calls: usize = 0,
 
@@ -594,14 +604,15 @@ test "schedule: a nondeterministic run is refused on the original and on the fin
                 .stops_failing => if (self.calls == 1) steady else null,
                 .starts_failing => if (self.calls == 1) null else steady,
                 .changes_failure => if (self.calls == 1) steady else .{ .failure_kind = .timeout },
+                .late_trigger => if (self.calls <= 3) steady else .{ .failure_kind = .crash, .trigger_id = "later" },
                 .only_final => unreachable,
             };
         }
     };
-    inline for (.{ .only_final, .stops_failing, .changes_failure, .starts_failing }) |mode| {
+    inline for (.{ .only_final, .late_trigger, .stops_failing, .changes_failure, .starts_failing }) |mode| {
         var flaky: Flaky = .{ .mode = mode };
-        try testing.expectError(error.NondeterministicRun, minimize(u8, testing.allocator, 0, &.{ 1, 2, 3 }, .{}, &flaky, Flaky.run));
-        try testing.expectEqual(mode == .only_final, flaky.calls > 2);
+        try testing.expectError(error.NondeterministicRun, minimize(u8, testing.allocator, 0, &.{ 1, 2, 3 }, .{ .require_same_trigger = true }, &flaky, Flaky.run));
+        try testing.expectEqual(mode == .only_final or mode == .late_trigger, flaky.calls > 2);
     }
 }
 
