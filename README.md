@@ -158,12 +158,13 @@ while (net.poll(now_ns)) |packet| deliver(packet.to, packet.payload.slice());
 const wake_ns = net.nextDeadlineNs();
 ```
 
-* **Decisions:** Each one is an integer function of the layer seed, packet ID, and copy number. Layer seeds come from the root seed, the layer kind, and its position among layers of that kind, so adding a different layer does not change existing decisions. Packet IDs must be unique if you call `send` instead of `submit`.
+* **Decisions:** Each one is an integer function of the layer seed, packet ID, and copy number. Layer seeds come from the root seed, the layer kind, and its position among layers of that kind, so adding a different layer does not change existing decisions. When a stack is the base of another stack, the outer layers are numbered after the inner ones. If you call a layer's `Wrap` directly, give each layer of a kind its own `occurrence`, counting up from 0 at the innermost. Packet IDs must be unique if you call `send` instead of `submit`.
 * **Backpressure:** If a send returns an error, that packet was not accepted, so poll and then retry it. A copy or a held packet that meets a full queue stays in its layer and goes out later. Until then, new sends return the error.
-* **Reordering:** A held packet is released after a number of later packets pass it or when `hold_ns` expires, whichever is first. It becomes ready no earlier than the packets that passed it.
-* **Traces and scripts:** `net.trace().digest` covers every event, including those evicted from the ring. `net.trace().writeScript(&buffer)` returns the decisions, and `Net.initScripted(.{}, script)` replays them. It fails if the ring evicted any event. `firstDifference` finds where two traces diverge.
+* **Refused packets:** If the transport refuses a held packet or a copy with any error other than `QueueFull`, such as `ClockOverflow` or a link that is down, `net.stalledError()` returns that error and `nextDeadlineNs` stops counting the packet, so a deadline loop ends. The packet is kept and retried on each `send` and `poll`. Check `stalledError()` when `nextDeadlineNs()` returns null.
+* **Reordering:** A held packet is released after a number of later packets pass it or when `hold_ns` expires, whichever is first. It becomes ready no earlier than the packets that passed it. Unless the transport refuses it, the release takes effect at that moment even if you poll later. `hold_ns` must be above 0 when `ppm` is.
+* **Traces and scripts:** `net.trace().digest` covers every event, including those evicted from the ring. `net.trace().writeScript(&buffer)` returns the decisions, and `Net.initScripted(.{}, script)` replays them. It returns `error.TraceTruncated` if the ring evicted any event and `error.TraceIncomplete` if a fault layer sits below the recorder, so list `RecordTrace` last. With several recorders, `trace()` picks the innermost. For nested stacks, put the recorder in the inner one, read it with `net.base().trace()`, and give its script to both. `firstDifference` finds where two traces diverge.
 * **Shrinking a script:** A script is a list of `layers.Decision` values, so `minimizeSchedule(layers.Decision, ...)` shrinks it. Call `Net.initScripted(.{}, events)` in `run`.
-* **Your own transport:** Any struct with `Message`, `SendError`, `send`, `poll`, `nextDeadlineNs`, and `note` can be the base. A mismatch is a compile error that names the missing declaration. A send that returns an error must not keep the packet.
+* **Your own transport:** Any struct with `Message`, `SendError`, `send`, `poll`, `nextDeadlineNs`, and `note` can be the base. A mismatch is a compile error that names the missing declaration. A send that returns an error must not keep the packet. If a refusal ends at a known time, include that time in `nextDeadlineNs`. A transport that wraps another must also declare `pub const layer_kinds = layers.layerKinds(Inner)`.
 
 ## Shrinking a failing fault schedule
 
@@ -179,7 +180,7 @@ defer result.deinit(allocator);
 try result.writeReport(writer);
 ```
 
-The report ends with a `const descriptor = "sinebar.schedule.v1:...";` line. Paste it into a test:
+The report ends with a `const descriptor = "sinebar.schedule.v2:...";` line. Paste it into a test:
 
 ```zig
 var replayed = try sinebar.replaySchedule(sinebar.FaultEvent, allocator, descriptor, &sim, run);
@@ -190,6 +191,7 @@ try std.testing.expectEqual(.no_failure, replayed.verdict);
 * `run` must start from fresh state and depend only on the seed and events. The original and final schedules are run again, and a different outcome returns `error.NondeterministicRun`.
 * `is_minimal` means that removing any single event makes the failure go away. It is false when `max_evaluations` ran out.
 * Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep packet or step IDs fixed while amounts such as delays shrink.
+* The descriptor holds the whole failure signature, and `reproduced` means every field matches, including `trigger_id`.
 * A truncated descriptor, or one whose checksum does not match, is rejected. The checksum catches damaged pastes, not deliberate edits.
 * A descriptor recorded for an event type with different fields is rejected. Types with the same field names and types are interchangeable.
 

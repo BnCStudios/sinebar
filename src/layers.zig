@@ -15,6 +15,7 @@ pub const LayerError = error{
 pub const ConfigError = error{InvalidConfig};
 
 pub const ScriptError = error{
+    TraceIncomplete,
     TraceTruncated,
     ScriptFull,
 };
@@ -194,6 +195,25 @@ pub fn assertTransport(comptime T: type) void {
     }
 }
 
+pub fn layerKinds(comptime T: type) []const LayerKind {
+    return if (@hasDecl(T, "layer_kinds")) T.layer_kinds else &.{};
+}
+
+fn seesEveryFault(comptime kinds_below: []const LayerKind) bool {
+    for (kinds_below) |kind| {
+        if (kind != .record_trace) return false;
+    }
+    return true;
+}
+
+fn innerStall(inner: anytype) ?@TypeOf(inner.*).SendError {
+    return if (@hasDecl(@TypeOf(inner.*), "stalledError")) inner.stalledError() else null;
+}
+
+fn terminalOnly(err: anytype) ?@TypeOf(err) {
+    return if (err == error.QueueFull) null else err;
+}
+
 pub fn PacketQueue(comptime Msg: type, comptime capacity: usize) type {
     comptime {
         if (capacity == 0) @compileError("layers.PacketQueue: capacity must be at least 1");
@@ -335,6 +355,7 @@ pub const Latency = struct {
 
             pub const Message = Inner.Message;
             pub const SendError = LayerError || Inner.SendError;
+            pub const layer_kinds: []const LayerKind = &[_]LayerKind{kind} ++ layerKinds(Inner);
 
             inner: Inner,
             slot: LayerSlot,
@@ -373,6 +394,10 @@ pub const Latency = struct {
                 return self.inner.nextDeadlineNs();
             }
 
+            pub fn stalledError(self: *const Self) ?SendError {
+                return innerStall(&self.inner);
+            }
+
             pub fn note(self: *Self, event: Event) void {
                 self.inner.note(event);
             }
@@ -403,6 +428,7 @@ pub const DropPackets = struct {
 
             pub const Message = Inner.Message;
             pub const SendError = LayerError || Inner.SendError;
+            pub const layer_kinds: []const LayerKind = &[_]LayerKind{kind} ++ layerKinds(Inner);
 
             inner: Inner,
             slot: LayerSlot,
@@ -432,6 +458,10 @@ pub const DropPackets = struct {
 
             pub fn nextDeadlineNs(self: *const Self) ?u64 {
                 return self.inner.nextDeadlineNs();
+            }
+
+            pub fn stalledError(self: *const Self) ?SendError {
+                return innerStall(&self.inner);
             }
 
             pub fn note(self: *Self, event: Event) void {
@@ -467,6 +497,7 @@ pub fn Reorder(comptime capacity: usize) type {
 
                 pub const Message = Inner.Message;
                 pub const SendError = LayerError || Inner.SendError;
+                pub const layer_kinds: []const LayerKind = &[_]LayerKind{kind} ++ layerKinds(Inner);
 
                 const Held = struct {
                     packet: Packet(Message),
@@ -482,6 +513,7 @@ pub fn Reorder(comptime capacity: usize) type {
                 held: [capacity]Held,
                 held_len: usize,
                 next_arrival: u64,
+                released_ns: u64,
                 blocked: ?SendError,
 
                 pub fn init(inner: Inner, slot: LayerSlot, config: Config) ConfigError!Self {
@@ -492,11 +524,15 @@ pub fn Reorder(comptime capacity: usize) type {
                 }
 
                 fn configure(self: *Self, slot: LayerSlot, config: Config) ConfigError!void {
-                    if (config == .seeded and config.seeded.ppm > ppm_scale) return error.InvalidConfig;
+                    if (config == .seeded) {
+                        const cfg = config.seeded;
+                        if (cfg.ppm > ppm_scale or (cfg.ppm > 0 and cfg.hold_ns == 0)) return error.InvalidConfig;
+                    }
                     self.slot = slot;
                     self.config = config;
                     self.held_len = 0;
                     self.next_arrival = 0;
+                    self.released_ns = 0;
                     self.blocked = null;
                 }
 
@@ -536,10 +572,16 @@ pub fn Reorder(comptime capacity: usize) type {
 
                 pub fn nextDeadlineNs(self: *const Self) ?u64 {
                     const inner_ns = self.inner.nextDeadlineNs();
-                    if (self.held_len == 0) return inner_ns;
-                    if (self.blocked != null and inner_ns != null) return inner_ns;
+                    if (self.held_len == 0 or self.blocked != null) return inner_ns;
                     const due_ns = self.held[self.firstDue()].due_ns;
                     return @min(due_ns, inner_ns orelse due_ns);
+                }
+
+                pub fn stalledError(self: *const Self) ?SendError {
+                    if (self.blocked) |err| {
+                        if (terminalOnly(err)) |terminal| return terminal;
+                    }
+                    return innerStall(&self.inner);
                 }
 
                 pub fn note(self: *Self, event: Event) void {
@@ -582,29 +624,34 @@ pub fn Reorder(comptime capacity: usize) type {
                         const index = self.firstDue();
                         const entry = self.held[index];
                         if (entry.due_ns > now_ns) return;
+                        const release_ns = if (self.blocked != null)
+                            now_ns
+                        else
+                            @min(now_ns, @max(entry.due_ns, self.released_ns));
                         var packet = entry.packet;
                         packet.ready_at_ns = @max(entry.not_before_ns, entry.due_ns);
-                        self.inner.send(now_ns, packet) catch |err| {
+                        self.inner.send(release_ns, packet) catch |err| {
                             self.blocked = err;
                             return err;
                         };
                         self.blocked = null;
+                        self.released_ns = release_ns;
                         self.held_len -= 1;
                         if (index != self.held_len) self.held[index] = self.held[self.held_len];
-                        var event = eventFor(.release, self.slot, now_ns, packet);
+                        var event = eventFor(.release, self.slot, release_ns, packet);
                         event.value_ns = packet.ready_at_ns;
                         self.inner.note(event);
-                        self.overtake(now_ns, entry.arrival, packet.ready_at_ns);
+                        self.overtake(release_ns, entry.arrival, packet.ready_at_ns);
                     }
                 }
 
-                fn overtake(self: *Self, now_ns: u64, arrival: u64, ready_at_ns: u64) void {
+                fn overtake(self: *Self, passed_ns: u64, arrival: u64, ready_at_ns: u64) void {
                     for (self.held[0..self.held_len]) |*entry| {
                         if (entry.arrival > arrival) continue;
                         entry.not_before_ns = @max(entry.not_before_ns, ready_at_ns);
                         if (entry.after_left == 0) continue;
                         entry.after_left -= 1;
-                        if (entry.after_left == 0) entry.due_ns = @min(entry.due_ns, now_ns);
+                        if (entry.after_left == 0) entry.due_ns = @min(entry.due_ns, passed_ns);
                     }
                 }
             };
@@ -626,6 +673,7 @@ pub const Duplicate = struct {
 
             pub const Message = Inner.Message;
             pub const SendError = LayerError || Inner.SendError;
+            pub const layer_kinds: []const LayerKind = &[_]LayerKind{kind} ++ layerKinds(Inner);
 
             const Owed = struct {
                 packet: Packet(Message),
@@ -637,6 +685,7 @@ pub const Duplicate = struct {
             slot: LayerSlot,
             config: Config,
             owed: ?Owed,
+            blocked: ?SendError,
 
             pub fn init(inner: Inner, slot: LayerSlot, config: Config) ConfigError!Self {
                 var self: Self = undefined;
@@ -654,6 +703,7 @@ pub const Duplicate = struct {
                 self.slot = slot;
                 self.config = config;
                 self.owed = null;
+                self.blocked = null;
             }
 
             pub fn send(self: *Self, now_ns: u64, packet: Packet(Message)) SendError!void {
@@ -676,8 +726,14 @@ pub const Duplicate = struct {
             }
 
             pub fn nextDeadlineNs(self: *const Self) ?u64 {
-                if (self.inner.nextDeadlineNs()) |inner_ns| return inner_ns;
-                return if (self.owed) |owed| owed.packet.ready_at_ns else null;
+                return self.inner.nextDeadlineNs();
+            }
+
+            pub fn stalledError(self: *const Self) ?SendError {
+                if (self.blocked) |err| {
+                    if (terminalOnly(err)) |terminal| return terminal;
+                }
+                return innerStall(&self.inner);
             }
 
             pub fn note(self: *Self, event: Event) void {
@@ -704,7 +760,11 @@ pub const Duplicate = struct {
                 while (owed.sent < owed.copies) {
                     var packet = owed.packet;
                     packet.copy +%= stride *% (@as(u32, owed.sent) + 1);
-                    try self.inner.send(now_ns, packet);
+                    self.inner.send(now_ns, packet) catch |err| {
+                        self.blocked = err;
+                        return err;
+                    };
+                    self.blocked = null;
                     owed.sent += 1;
                 }
                 self.owed = null;
@@ -726,6 +786,7 @@ pub fn Trace(comptime ring_capacity: usize) type {
         total: u64 = 0,
         digest: u64 = hash.default_seed,
         evicted_digest: u64 = hash.default_seed,
+        sees_every_fault: bool = true,
 
         pub const Iterator = struct {
             trace: *const Self,
@@ -762,6 +823,7 @@ pub fn Trace(comptime ring_capacity: usize) type {
         }
 
         pub fn writeScript(self: *const Self, out: []Decision) ScriptError![]const Decision {
+            if (!self.sees_every_fault) return error.TraceIncomplete;
             if (self.firstIndex() > 0) return error.TraceTruncated;
             var len: usize = 0;
             var events = self.iterator();
@@ -832,6 +894,7 @@ pub fn RecordTrace(comptime capacity: usize) type {
 
                 pub const Message = Inner.Message;
                 pub const SendError = Inner.SendError;
+                pub const layer_kinds: []const LayerKind = &[_]LayerKind{kind} ++ layerKinds(Inner);
                 pub const Ring = Trace(capacity);
 
                 inner: Inner,
@@ -847,7 +910,7 @@ pub fn RecordTrace(comptime capacity: usize) type {
                 fn configure(self: *Self, slot: LayerSlot, config: Config) ConfigError!void {
                     _ = slot;
                     _ = config;
-                    self.trace = .{};
+                    self.trace = .{ .sees_every_fault = comptime seesEveryFault(layerKinds(Inner)) };
                 }
 
                 pub fn send(self: *Self, now_ns: u64, packet: Packet(Message)) SendError!void {
@@ -863,6 +926,10 @@ pub fn RecordTrace(comptime capacity: usize) type {
 
                 pub fn nextDeadlineNs(self: *const Self) ?u64 {
                     return self.inner.nextDeadlineNs();
+                }
+
+                pub fn stalledError(self: *const Self) ?SendError {
+                    return innerStall(&self.inner);
                 }
 
                 pub fn note(self: *Self, event: Event) void {
@@ -910,15 +977,21 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
         break :blk types;
     };
 
+    const kinds: [count]LayerKind = comptime blk: {
+        var out: [count]LayerKind = undefined;
+        for (0..count) |index| out[index] = layer_list[index].kind;
+        break :blk out;
+    };
+
     const occurrences: [count]u8 = comptime blk: {
         var out: [count]u8 = undefined;
         for (0..count) |index| {
             out[index] = 0;
-            for (0..index) |earlier| {
-                if (layer_list[earlier].kind == layer_list[index].kind) out[index] += 1;
+            for (layerKinds(Base) ++ kinds[0..index]) |other| {
+                if (other == kinds[index]) out[index] += 1;
             }
-            if (layer_list[index].kind == .duplicate and out[index] >= max_duplicate_layers) {
-                @compileError("layers.Stack: at most 4 Duplicate layers are supported");
+            if (kinds[index] == .duplicate and out[index] >= max_duplicate_layers) {
+                @compileError("layers.Stack: at most 4 Duplicate layers are supported, including those in the base transport");
             }
         }
         break :blk out;
@@ -936,6 +1009,7 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
         pub const Message = Base.Message;
         pub const SendError = wrapped[0].SendError;
         pub const Configs = @Tuple(&config_types);
+        pub const layer_kinds: []const LayerKind = &kinds ++ layerKinds(Base);
 
         top: wrapped[0],
         next_id: u64,
@@ -946,9 +1020,12 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
             self.base().* = base_transport;
             inline for (0..count) |index| {
                 try self.layer(index).configure(.{
-                    .seed = layerSeed(root_seed, layer_list[index].kind, occurrences[index]),
+                    .seed = layerSeed(root_seed, kinds[index], occurrences[index]),
                     .occurrence = occurrences[index],
                 }, configs[index]);
+                if (comptime kinds[index] == .record_trace) {
+                    self.layer(index).trace.sees_every_fault = comptime seesEveryFault(layer_kinds[index + 1 ..]);
+                }
             }
             return self;
         }
@@ -956,7 +1033,7 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
         pub fn initScripted(base_transport: Base, script: []const Decision) Self {
             var configs: Configs = undefined;
             inline for (0..count) |index| {
-                configs[index] = if (comptime layer_list[index].kind == .record_trace) .{} else .{ .scripted = script };
+                configs[index] = if (comptime kinds[index] == .record_trace) .{} else .{ .scripted = script };
             }
             return init(base_transport, 0, configs) catch unreachable;
         }
@@ -980,6 +1057,10 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
             return self.top.nextDeadlineNs();
         }
 
+        pub fn stalledError(self: *const Self) ?SendError {
+            return innerStall(&self.top);
+        }
+
         pub fn note(self: *Self, event: Event) void {
             self.top.note(event);
         }
@@ -998,8 +1079,10 @@ pub fn Stack(comptime Base: type, comptime layer_list: anytype) type {
 
         fn traceIndex() usize {
             comptime {
-                for (0..count) |index| {
-                    if (layer_list[index].kind == .record_trace) return index;
+                var index = count;
+                while (index > 0) {
+                    index -= 1;
+                    if (kinds[index] == .record_trace) return index;
                 }
                 @compileError("layers.Stack: trace() needs a RecordTrace layer");
             }
@@ -1031,6 +1114,37 @@ fn expectIdle(net: anytype) !void {
     try testing.expectEqual(null, net.poll(std.math.maxInt(u64)));
     try testing.expectEqual(null, net.nextDeadlineNs());
 }
+
+const Loopback = struct {
+    const Self = @This();
+    pub const Message = u32;
+    pub const SendError = error{LinkDown};
+
+    up: bool = true,
+    packet: ?Packet(u32) = null,
+
+    pub fn send(self: *Self, now_ns: u64, packet: Packet(u32)) SendError!void {
+        _ = now_ns;
+        if (!self.up or self.packet != null) return error.LinkDown;
+        self.packet = packet;
+    }
+
+    pub fn poll(self: *Self, now_ns: u64) ?Packet(u32) {
+        const packet = self.packet orelse return null;
+        if (packet.ready_at_ns > now_ns) return null;
+        self.packet = null;
+        return packet;
+    }
+
+    pub fn nextDeadlineNs(self: *const Self) ?u64 {
+        return if (self.packet) |packet| packet.ready_at_ns else null;
+    }
+
+    pub fn note(self: *Self, event: Event) void {
+        _ = self;
+        _ = event;
+    }
+};
 
 const RunStats = struct {
     delivered: u32 = 0,
@@ -1195,6 +1309,7 @@ test "Reorder keeps a due packet when the inner queue is full and releases it on
     try net.send(0, testPacket(2, 50));
     try testing.expectEqual(1, net.heldCount());
     try testing.expectError(error.QueueFull, net.send(0, testPacket(3, 0)));
+    try testing.expectEqual(null, net.stalledError());
     try testing.expectEqual(null, net.poll(10));
     try testing.expectEqual(50, net.nextDeadlineNs());
     try expectDelivery(&net, 50, 2, 0);
@@ -1206,11 +1321,140 @@ test "Reorder keeps a due packet when the inner queue is full and releases it on
     try expectIdle(&net);
 }
 
+test "Reorder rejects a hold time of zero because nothing could overtake the packet" {
+    const Net = Reorder(1).Wrap(TestQueue);
+    try testing.expectError(error.InvalidConfig, Net.init(.{}, .{}, .{ .seeded = .{ .ppm = 1, .max_after_packets = 3 } }));
+    _ = try Net.init(.{}, .{}, .{ .seeded = .{ .ppm = 0, .max_after_packets = 3 } });
+    _ = try Net.init(.{}, .{}, .{ .seeded = .{ .ppm = 1, .hold_ns = 1 } });
+}
+
+test "Reorder releases at the logical time however late it is polled" {
+    const script = [_]Decision{
+        .{ .id = 0, .action = .{ .hold = .{ .after_packets = 1, .hold_ns = 10 } } },
+        .{ .id = 1, .action = .{ .hold = .{ .hold_ns = 5 } } },
+        .{ .id = 2, .action = .{ .hold = .{ .hold_ns = 8 } } },
+    };
+    for ([_][]const u64{ &.{ 5, 8, 10 }, &.{9}, &.{10}, &.{1_000} }) |poll_times| {
+        var net = Stack(TestQueue, .{ Reorder(3), RecordTrace(32) }).initScripted(.{}, &script);
+        for (0..3) |_| _ = try net.submit(0, 0, 1, 0);
+        var order: [3]u64 = undefined;
+        var len: usize = 0;
+        for (poll_times) |now_ns| {
+            while (net.poll(now_ns)) |packet| : (len += 1) order[len] = packet.id;
+        }
+        try testing.expectEqualSlices(u64, &.{ 1, 0, 2 }, order[0..len]);
+        var releases: [3]u64 = undefined;
+        len = 0;
+        var events = net.trace().iterator();
+        while (events.next()) |event| {
+            if (event.kind != .release) continue;
+            releases[len] = event.at_ns;
+            len += 1;
+        }
+        try testing.expectEqualSlices(u64, &.{ 5, 5, 8 }, releases[0..len]);
+    }
+}
+
+test "delivery order and ready times do not depend on how often the stack is polled" {
+    const packet_count = 128;
+    const Net = Stack(PacketQueue(u32, packet_count), .{ Reorder(packet_count), Latency });
+    const Delivery = struct { id: u64, ready_at_ns: u64 };
+    const Run = struct {
+        fn collect(seed: u64, at_deadlines: bool, out: *[packet_count]Delivery) !void {
+            var net = try Net.init(.{}, seed, .{
+                .{ .seeded = .{ .ppm = 400_000, .max_after_packets = 4, .hold_ns = 750 } },
+                .{ .seeded = .{ .fixed_ns = 30, .jitter_ns = 400 } },
+            });
+            var len: usize = 0;
+            for (0..packet_count) |index| {
+                const now_ns = @as(u64, index) * 100;
+                if (at_deadlines) {
+                    while (net.nextDeadlineNs()) |next_ns| {
+                        if (next_ns > now_ns) break;
+                        drain(&net, next_ns, out, &len);
+                    }
+                } else if (index % 16 == 15) drain(&net, now_ns, out, &len);
+                _ = try net.submit(now_ns, 0, 1, 0);
+            }
+            if (at_deadlines) {
+                while (net.nextDeadlineNs()) |next_ns| drain(&net, next_ns, out, &len);
+            }
+            drain(&net, 1_000_000, out, &len);
+            try testing.expectEqual(packet_count, len);
+        }
+
+        fn drain(net: *Net, now_ns: u64, out: *[packet_count]Delivery, len: *usize) void {
+            while (net.poll(now_ns)) |packet| : (len.* += 1) {
+                out[len.*] = .{ .id = packet.id, .ready_at_ns = packet.ready_at_ns };
+            }
+        }
+    };
+    for (0..32) |seed| {
+        var often: [packet_count]Delivery = undefined;
+        var rarely: [packet_count]Delivery = undefined;
+        try Run.collect(seed, true, &often);
+        try Run.collect(seed, false, &rarely);
+        try testing.expectEqualSlices(Delivery, &often, &rarely);
+    }
+}
+
+test "a held packet that the transport refuses is kept without a deadline until the link returns" {
+    const script = [_]Decision{.{ .id = 0, .action = .{ .hold = .{ .hold_ns = 5 } } }};
+    var net = Stack(Loopback, .{ Latency, Reorder(2), DropPackets, RecordTrace(16) }).initScripted(.{}, &script);
+    _ = try net.submit(0, 0, 1, 77);
+    try testing.expectEqual(5, net.nextDeadlineNs());
+    net.base().up = false;
+    try testing.expectEqual(null, net.poll(5));
+    try testing.expectEqual(null, net.nextDeadlineNs());
+    try testing.expectEqual(error.LinkDown, net.stalledError().?);
+    try testing.expectError(error.LinkDown, net.submit(6, 0, 1, 78));
+    try testing.expectEqual(1, net.layer(1).heldCount());
+
+    net.base().up = true;
+    try testing.expectEqual(77, net.poll(20).?.payload);
+    try testing.expectEqual(null, net.stalledError());
+    try expectIdle(&net);
+}
+
+test "an owed copy that the transport refuses is kept without a deadline until the link returns" {
+    const script = [_]Decision{.{ .id = 0, .action = .{ .copies = 1 } }};
+    var net = Stack(Loopback, .{ Duplicate, RecordTrace(16) }).initScripted(.{}, &script);
+    _ = try net.submit(3, 0, 1, 77);
+    try testing.expectEqual(3, net.nextDeadlineNs());
+    net.base().up = false;
+    try expectDelivery(&net, 3, 0, 0);
+    try testing.expectEqual(null, net.nextDeadlineNs());
+    try testing.expectEqual(error.LinkDown, net.stalledError().?);
+    try testing.expectEqual(1, net.layer(0).owedCount());
+
+    net.base().up = true;
+    try expectDelivery(&net, 9, 0, 1);
+    try testing.expectEqual(null, net.stalledError());
+    try expectIdle(&net);
+}
+
+test "a deadline loop ends when a held packet can only overflow the clock" {
+    var net = try Stack(TestQueue, .{ Reorder(1), Latency }).init(.{}, 1, .{
+        .{ .seeded = .{ .ppm = ppm_scale, .hold_ns = 1 } },
+        .{ .seeded = .{ .fixed_ns = std.math.maxInt(u64) } },
+    });
+    _ = try net.submit(0, 0, 1, 0);
+    var polls: u32 = 0;
+    while (net.nextDeadlineNs()) |now_ns| : (polls += 1) {
+        try testing.expect(polls < 4);
+        try testing.expectEqual(null, net.poll(now_ns));
+    }
+    try testing.expectEqual(1, polls);
+    try testing.expectEqual(error.ClockOverflow, net.stalledError().?);
+    try testing.expectError(error.ClockOverflow, net.submit(1, 0, 1, 0));
+}
+
 test "Duplicate owes copies that hit a full queue and never resends the original" {
     const script = [_]Decision{.{ .id = 1, .action = .{ .copies = 2 } }};
     var net = try Duplicate.Wrap(PacketQueue(u32, 2)).init(.{}, .{}, .{ .scripted = &script });
     try net.send(0, testPacket(1, 0));
     try testing.expectEqual(1, net.owedCount());
+    try testing.expectEqual(null, net.stalledError());
     try testing.expectError(error.QueueFull, net.send(0, testPacket(2, 0)));
     try testing.expectError(error.QueueFull, net.send(0, testPacket(2, 0)));
     try expectDelivery(&net, 0, 1, 0);
@@ -1232,6 +1476,77 @@ test "stacked Duplicate layers give every copy a distinct number" {
     _ = try net.submit(0, 0, 1, 9);
     for ([_]u32{ 0, 256, 1, 257 }) |copy| try expectDelivery(&net, 0, 0, copy);
     try expectIdle(&net);
+}
+
+test "nested stacks draw separate faults, number copies apart and replay from one script" {
+    const Inner = Stack(PacketQueue(u32, 16), .{ Duplicate, DropPackets, RecordTrace(1024) });
+    const Outer = Stack(Inner, .{ Duplicate, DropPackets });
+    const Run = struct {
+        fn collect(net: *Outer) ![64]u32 {
+            var copies: [64]u32 = @splat(0);
+            for (&copies, 0..) |*seen, index| {
+                _ = try net.submit(index, 0, 1, 0);
+                while (net.poll(index)) |packet| {
+                    const place: u5 = switch (packet.copy) {
+                        0 => 0,
+                        1 => 1,
+                        256 => 2,
+                        257 => 3,
+                        else => return error.TestUnexpectedCopy,
+                    };
+                    const bit = @as(u32, 1) << place;
+                    try testing.expect(seen.* & bit == 0);
+                    seen.* |= bit;
+                }
+            }
+            return copies;
+        }
+    };
+    const duplicate: Duplicate.Config = .{ .seeded = .{ .ppm = 600_000 } };
+    const drop: DropPackets.Config = .{ .seeded = .{ .ppm = 200_000 } };
+    var net = try Outer.init(try Inner.init(.{}, 7, .{ duplicate, drop, .{} }), 7, .{ duplicate, drop });
+    const copies = try Run.collect(&net);
+    var combined: u32 = 0;
+    for (copies) |seen| combined |= seen;
+    try testing.expectEqual(0b1111, combined);
+    try testing.expect(net.layer(0).slot.seed != net.base().layer(0).slot.seed);
+    try testing.expect(net.layer(1).slot.seed != net.base().layer(1).slot.seed);
+
+    var buffer: [512]Decision = undefined;
+    const script = try net.base().trace().writeScript(&buffer);
+    for (script, 0..) |decision, index| {
+        for (script[0..index]) |earlier| try testing.expect(!std.meta.eql(earlier.identity(), decision.identity()));
+    }
+    var replayed = Outer.initScripted(Inner.initScripted(.{}, script), script);
+    try testing.expectEqual(copies, try Run.collect(&replayed));
+    try testing.expectEqual(null, firstDifference(net.base().trace(), replayed.base().trace()));
+}
+
+test "a trace refuses to write a script when a fault layer sits below its recorder" {
+    const drop: DropPackets.Config = .{ .seeded = .{ .ppm = ppm_scale } };
+    var buffer: [4]Decision = undefined;
+
+    var above = try Stack(TestQueue, .{ RecordTrace(8), DropPackets }).init(.{}, 1, .{ .{}, drop });
+    _ = try above.submit(0, 0, 1, 0);
+    try testing.expectError(error.TraceIncomplete, above.trace().writeScript(&buffer));
+
+    const Both = Stack(TestQueue, .{ RecordTrace(8), DropPackets, RecordTrace(16) });
+    var both = try Both.init(.{}, 1, .{ .{}, drop, .{} });
+    _ = try both.submit(0, 0, 1, 0);
+    try testing.expectError(error.TraceIncomplete, both.layer(0).trace.writeScript(&buffer));
+    const script = try both.trace().writeScript(&buffer);
+    try testing.expectEqualSlices(Decision, &.{.{ .id = 0, .action = .drop }}, script);
+    var replayed = Both.initScripted(.{}, script);
+    _ = try replayed.submit(0, 0, 1, 0);
+    try expectIdle(&replayed);
+
+    var nested = try Stack(Both, .{RecordTrace(8)}).init(both, 1, .{.{}});
+    try testing.expectError(error.TraceIncomplete, nested.trace().writeScript(&buffer));
+    try testing.expectEqual(1, (try nested.base().trace().writeScript(&buffer)).len);
+
+    const Direct = RecordTrace(8).Wrap(DropPackets.Wrap(TestQueue));
+    var direct = try Direct.init(try DropPackets.Wrap(TestQueue).init(.{}, .{}, drop), .{}, .{});
+    try testing.expectError(error.TraceIncomplete, direct.trace.writeScript(&buffer));
 }
 
 test "Trace keeps a full digest across eviction and finds the first difference" {
@@ -1449,36 +1764,6 @@ test "a failing seeded stack shrinks to a one-minimal script that replays from i
 }
 
 test "a caller-owned transport and a nested stack both work as a base" {
-    const Loopback = struct {
-        const Self = @This();
-        pub const Message = u32;
-        pub const SendError = error{LinkDown};
-
-        up: bool = true,
-        packet: ?Packet(u32) = null,
-
-        pub fn send(self: *Self, now_ns: u64, packet: Packet(u32)) SendError!void {
-            _ = now_ns;
-            if (!self.up or self.packet != null) return error.LinkDown;
-            self.packet = packet;
-        }
-
-        pub fn poll(self: *Self, now_ns: u64) ?Packet(u32) {
-            const packet = self.packet orelse return null;
-            if (packet.ready_at_ns > now_ns) return null;
-            self.packet = null;
-            return packet;
-        }
-
-        pub fn nextDeadlineNs(self: *const Self) ?u64 {
-            return if (self.packet) |packet| packet.ready_at_ns else null;
-        }
-
-        pub fn note(self: *Self, event: Event) void {
-            _ = self;
-            _ = event;
-        }
-    };
     const Inner = Stack(Loopback, .{ Latency, RecordTrace(8) });
     const inner = try Inner.init(.{}, 1, .{ .{ .seeded = .{ .fixed_ns = 5 } }, .{} });
     var net = try Stack(Inner, .{Latency}).init(inner, 1, .{.{ .seeded = .{ .fixed_ns = 20 } }});

@@ -2,7 +2,7 @@ const std = @import("std");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
 
-pub const schema = "sinebar.schedule.v1";
+pub const schema = "sinebar.schedule.v2";
 pub const max_events: usize = 4096;
 
 const schema_family = "sinebar.schedule.v";
@@ -119,13 +119,14 @@ pub fn Recorded(comptime Event: type) type {
         const Self = @This();
 
         seed: u64,
-        failure_id: u64,
+        signature: shrink.FailureSignature,
         events: []Event,
         descriptor: []u8,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
             allocator.free(self.events);
             allocator.free(self.descriptor);
+            self.signature.deinitOwned(allocator);
             self.* = undefined;
         }
     };
@@ -146,13 +147,11 @@ pub fn Replayed(comptime Event: type) type {
         }
 
         pub fn writeReport(self: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-            try writer.print("schedule replay: {s}\nrecorded failure id: 0x{x:0>16}\n", .{
+            try writer.print("schedule replay: {s}\nrecorded failure: {f}\n", .{
                 @tagName(self.verdict),
-                self.recorded.failure_id,
+                self.recorded.signature,
             });
-            if (self.signature) |signature| {
-                try writer.print("observed failure id: 0x{x:0>16} {f}\n", .{ signature.hash64(), signature });
-            }
+            if (self.signature) |signature| try writer.print("observed failure: {f}\n", .{signature});
             try writeSchedule(Event, writer, self.recorded.seed, self.recorded.events, self.recorded.descriptor);
         }
     };
@@ -284,7 +283,7 @@ pub fn minimize(
     for (minimal, best.steps) |*event, step| event.* = step.action;
     try probe.confirm(minimal, best.signature, config.confirm_runs);
 
-    const descriptor = try encodeDescriptor(Event, allocator, seed, best.signature.hash64(), minimal);
+    const descriptor = try encodeDescriptor(Event, allocator, seed, best.signature, minimal);
     const signature = best.signature;
     best.signature = .{ .failure_kind = signature.failure_kind };
     return .{
@@ -307,11 +306,57 @@ fn checksum(sealed: []const u8) [16]u8 {
     return out;
 }
 
+fn writeSignature(writer: *std.Io.Writer, signature: shrink.FailureSignature) std.Io.Writer.Error!void {
+    try writer.writeByte(@backingInt(signature.failure_kind));
+    try writer.writeByte(@backingInt(signature.origin));
+    try writer.writeByte(@intFromBool(signature.oom_injected));
+    try writer.writeByte(@intFromBool(signature.exit_code != null));
+    if (signature.exit_code) |code| try writer.writeInt(u32, code, .little);
+    for ([_][]const u8{
+        signature.failed_invariant_id,
+        signature.error_code,
+        signature.expected_error_code,
+        signature.trigger_id,
+    }) |text| {
+        try writer.writeInt(u64, text.len, .little);
+        try writer.writeAll(text);
+    }
+}
+
+fn readSignature(reader: *std.Io.Reader) error{ ReadFailed, EndOfStream, InvalidSignature }!shrink.FailureSignature {
+    var signature: shrink.FailureSignature = .{
+        .failure_kind = std.enums.fromInt(shrink.FailureKind, try reader.takeByte()) orelse return error.InvalidSignature,
+        .origin = std.enums.fromInt(shrink.FailureOrigin, try reader.takeByte()) orelse return error.InvalidSignature,
+        .oom_injected = try readFlag(reader),
+    };
+    if (try readFlag(reader)) signature.exit_code = try reader.takeInt(u32, .little);
+    for ([_]*[]const u8{
+        &signature.failed_invariant_id,
+        &signature.error_code,
+        &signature.expected_error_code,
+        &signature.trigger_id,
+    }) |text| {
+        const len = try reader.takeInt(u64, .little);
+        if (len > reader.bufferedLen()) return error.InvalidSignature;
+        text.* = try reader.take(@intCast(len));
+    }
+    if (reader.bufferedLen() != 0) return error.InvalidSignature;
+    return signature;
+}
+
+fn readFlag(reader: *std.Io.Reader) error{ ReadFailed, EndOfStream, InvalidSignature }!bool {
+    return switch (try reader.takeByte()) {
+        0 => false,
+        1 => true,
+        else => error.InvalidSignature,
+    };
+}
+
 pub fn encodeDescriptor(
     comptime Event: type,
     allocator: std.mem.Allocator,
     seed: u64,
-    failure_id: u64,
+    signature: shrink.FailureSignature,
     events: []const Event,
 ) error{ OutOfMemory, ScheduleTooLong }![]u8 {
     if (events.len > max_events) return error.ScheduleTooLong;
@@ -319,9 +364,13 @@ pub fn encodeDescriptor(
     defer allocator.free(steps);
     for (steps, events) |*step, event| step.* = .init(event);
 
+    var identity: std.Io.Writer.Allocating = .init(allocator);
+    defer identity.deinit();
+    writeSignature(&identity.writer, signature) catch return error.OutOfMemory;
+
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    out.writer.print("{s}:{x:0>16}:{x:0>16}:", .{ schema, seed, failure_id }) catch return error.OutOfMemory;
+    out.writer.print("{s}:{x:0>16}:{b64}:", .{ schema, seed, identity.written() }) catch return error.OutOfMemory;
     trace.writeTraceBase64(Event, &out.writer, steps) catch |err| switch (err) {
         error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         else => unreachable,
@@ -347,25 +396,40 @@ pub fn parseDescriptor(
 
     var fields = std.mem.splitScalar(u8, text[body_start..body_end], ':');
     const seed = try parseHex(fields.first());
-    const failure_id = try parseHex(fields.next() orelse return error.MalformedDescriptor);
+    var signature = try decodeSignature(allocator, fields.next() orelse return error.MalformedDescriptor);
+    errdefer signature.deinitOwned(allocator);
     const events = try decodeEvents(Event, allocator, fields.rest());
     errdefer allocator.free(events);
 
-    const canonical = try encodeDescriptor(Event, allocator, seed, failure_id, events);
+    const canonical = try encodeDescriptor(Event, allocator, seed, signature, events);
     errdefer allocator.free(canonical);
     if (!std.mem.eql(u8, canonical, text)) return error.MalformedDescriptor;
-    return .{ .seed = seed, .failure_id = failure_id, .events = events, .descriptor = canonical };
+    return .{ .seed = seed, .signature = signature, .events = events, .descriptor = canonical };
 }
 
 fn parseHex(text: []const u8) error{MalformedDescriptor}!u64 {
     return std.fmt.parseInt(u64, text, 16) catch error.MalformedDescriptor;
 }
 
-fn decodeEvents(comptime Event: type, allocator: std.mem.Allocator, text: []const u8) DescriptorError![]Event {
+fn decodeBase64(allocator: std.mem.Allocator, text: []const u8) error{ OutOfMemory, MalformedDescriptor }![]u8 {
     const decoder = std.base64.standard.Decoder;
     const bytes = try allocator.alloc(u8, decoder.calcSizeForSlice(text) catch return error.MalformedDescriptor);
-    defer allocator.free(bytes);
+    errdefer allocator.free(bytes);
     decoder.decode(bytes, text) catch return error.MalformedDescriptor;
+    return bytes;
+}
+
+fn decodeSignature(allocator: std.mem.Allocator, text: []const u8) error{ OutOfMemory, MalformedDescriptor }!shrink.FailureSignature {
+    const bytes = try decodeBase64(allocator, text);
+    defer allocator.free(bytes);
+    var reader: std.Io.Reader = .fixed(bytes);
+    const borrowed = readSignature(&reader) catch return error.MalformedDescriptor;
+    return borrowed.dupe(allocator);
+}
+
+fn decodeEvents(comptime Event: type, allocator: std.mem.Allocator, text: []const u8) DescriptorError![]Event {
+    const bytes = try decodeBase64(allocator, text);
+    defer allocator.free(bytes);
 
     const budget = max_events *| @sizeOf(trace.TraceStep(Event));
     const steps = trace.decodeTraceWithBudget(Event, allocator, bytes, budget, null) catch |err| return switch (err) {
@@ -393,7 +457,7 @@ pub fn replay(
     const observed = try outcome;
     const signature: ?shrink.FailureSignature = if (observed) |found| try found.dupe(allocator) else null;
     const verdict: Verdict = if (signature) |found|
-        if (found.hash64() == recorded.failure_id) .reproduced else .different_failure
+        if (found.eql(recorded.signature)) .reproduced else .different_failure
     else
         .no_failure;
     return .{ .verdict = verdict, .recorded = recorded, .signature = signature };
@@ -471,7 +535,7 @@ const LeaseRace = struct {
 };
 
 const golden_seed: u64 = 1;
-const golden_descriptor = "sinebar.schedule.v1:0000000000000001:b3cb937093ad402d:U0JUUgEANbFdCVsaq7sDAAAAMgAAAAAAAAAAAAAAAAAAAAAAAAD//wAA/////wAA//8AAAAAAgBHAAAAAAAAAOgDAAAAAAAALgAAAAAAAAAAAAAAAAAAAAAAAAD//wAA/////wAA//8AAAAAAwD1AQAAAAAAAAkAAAAqAAAAAAAAAAAAAAAAAAAAAAAAAP//AAD/////AAD//wAAAAAAAFgAAAAAAAAA:816797b36709b515";
+const golden_descriptor = "sinebar.schedule.v2:0000000000000001:AAIAABIAAAAAAAAAc2luZ2xlX2xlYXNlX293bmVyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:U0JUUgEANbFdCVsaq7sDAAAAMgAAAAAAAAAAAAAAAAAAAAAAAAD//wAA/////wAA//8AAAAAAgBHAAAAAAAAAOgDAAAAAAAALgAAAAAAAAAAAAAAAAAAAAAAAAD//wAA/////wAA//8AAAAAAwD1AQAAAAAAAAkAAAAqAAAAAAAAAAAAAAAAAAAAAAAAAP//AAD/////AAD//wAAAAAAAFgAAAAAAAAA:0473c2a7b900dfad";
 
 fn expectOneMinimal(model: LeaseRace, events: []const FaultEvent) !void {
     for (0..events.len) |skip| {
@@ -633,7 +697,7 @@ test "schedule: a passing schedule and an error from run are reported as themsel
 test "schedule: descriptor rejects truncation, edits, other versions and other event types" {
     var parsed = try parseDescriptor(FaultEvent, testing.allocator, golden_descriptor);
     defer parsed.deinit(testing.allocator);
-    const rewritten = try encodeDescriptor(FaultEvent, testing.allocator, parsed.seed, parsed.failure_id, parsed.events);
+    const rewritten = try encodeDescriptor(FaultEvent, testing.allocator, parsed.seed, parsed.signature, parsed.events);
     defer testing.allocator.free(rewritten);
     try testing.expectEqualStrings(golden_descriptor, rewritten);
     for (golden_descriptor) |char| try testing.expect(char > ' ' and char < 0x7f and char != '"' and char != '\\');
@@ -657,6 +721,7 @@ test "schedule: descriptor rejects truncation, edits, other versions and other e
     }
     try testing.expectError(error.DescriptorDamaged, parseDescriptor(FaultEvent, testing.allocator, golden_descriptor ++ "\n"));
     try testing.expectError(error.EventSchemaMismatch, parseDescriptor(u8, testing.allocator, golden_descriptor));
+    try testing.expectError(error.UnsupportedDescriptorVersion, parseDescriptor(FaultEvent, testing.allocator, "sinebar.schedule.v1:0"));
 }
 
 fn reseal(text: []u8) void {
@@ -690,7 +755,10 @@ test "schedule: hostile descriptors with a valid checksum are canonical or rejec
     @memset(long, .init({}));
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try out.writer.print("{s}:{x:0>16}:{x:0>16}:", .{ schema, 0, 0 });
+    var identity: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer identity.deinit();
+    try writeSignature(&identity.writer, LeaseRace.split_brain);
+    try out.writer.print("{s}:{x:0>16}:{b64}:", .{ schema, 0, identity.written() });
     try trace.writeTraceBase64(void, &out.writer, long);
     try out.writer.print(":{x:0>16}", .{0});
     reseal(out.written());
@@ -721,6 +789,52 @@ test "schedule: replay reports reproduced, different failure and no failure" {
     try other.writeReport(&out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "schedule replay: different_failure\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "error=\"segfault\"") != null);
+}
+
+test "schedule: replay tells apart two failures whose 64-bit hashes collide" {
+    const Colliding = struct {
+        const block = "same\xdb\x28\xb4\xa0\xd1\x7e\x03\xe7";
+        const recorded: shrink.FailureSignature = .{ .failure_kind = .invariant_violation, .failed_invariant_id = block ++ "AAAAAAAA" };
+        const observed: shrink.FailureSignature = .{ .failure_kind = .invariant_violation, .failed_invariant_id = block ++ "BBBBBBBB" };
+
+        fn run(signature: shrink.FailureSignature, _: u64, _: []const u8) ?shrink.FailureSignature {
+            return signature;
+        }
+    };
+    try testing.expectEqual(Colliding.recorded.hash64(), Colliding.observed.hash64());
+    var result = try minimize(u8, testing.allocator, 0, &.{1}, .{}, Colliding.recorded, Colliding.run);
+    defer result.deinit(testing.allocator);
+    var same = try replay(u8, testing.allocator, result.descriptor, Colliding.recorded, Colliding.run);
+    defer same.deinit(testing.allocator);
+    try testing.expectEqual(.reproduced, same.verdict);
+    var other = try replay(u8, testing.allocator, result.descriptor, Colliding.observed, Colliding.run);
+    defer other.deinit(testing.allocator);
+    try testing.expectEqual(.different_failure, other.verdict);
+}
+
+test "schedule: a descriptor keeps every field of the failure signature" {
+    const signatures = [_]shrink.FailureSignature{
+        .{ .failure_kind = .invariant_violation },
+        .{ .failure_kind = .custom, .origin = .runner, .oom_injected = true, .exit_code = 0 },
+        .{
+            .failure_kind = .missing_expected_error,
+            .origin = .model,
+            .failed_invariant_id = "a:b\n\"",
+            .error_code = "ab",
+            .expected_error_code = "\x00\xff",
+            .exit_code = std.math.maxInt(u32),
+            .trigger_id = "step 7",
+        },
+        .{ .failure_kind = .missing_expected_error, .origin = .model, .failed_invariant_id = "a:b\n\"a", .error_code = "b" },
+    };
+    for (signatures) |signature| {
+        const descriptor = try encodeDescriptor(u8, testing.allocator, 9, signature, &.{ 1, 2 });
+        defer testing.allocator.free(descriptor);
+        var parsed = try parseDescriptor(u8, testing.allocator, descriptor);
+        defer parsed.deinit(testing.allocator);
+        try testing.expect(parsed.signature.eql(signature));
+        try testing.expectEqualSlices(u8, &.{ 1, 2 }, parsed.events);
+    }
 }
 
 test "schedule: the report prints the seed, every event and a pasteable descriptor" {
