@@ -9,6 +9,7 @@ const ModuleTargetSpec = struct {
 const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-env", .source_path = "src/env.zig" },
     .{ .step_name = "test-fault-stream", .source_path = "src/fault_stream.zig" },
+    .{ .step_name = "test-layers", .source_path = "src/layers.zig" },
     .{ .step_name = "test-sim-io", .source_path = "src/sim_io.zig" },
     .{ .step_name = "test-crash-oracle", .source_path = "src/crash_oracle.zig" },
     .{ .step_name = "test-sim-net", .source_path = "src/sim_net.zig" },
