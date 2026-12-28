@@ -25,7 +25,7 @@ Before you push, run `zig fmt --check .`, `test`, and `audit`. The `.githooks/pr
 
 - **No dependencies:** `.dependencies` in `build.zig.zon` stays empty.
 - **No comments:** Zig files in `src`, `examples`, and `tools`, plus `build.zig`, contain no `//`, `///`, or `//!` comments.
-- **OS access is sealed:** Only the modules in `sealed_os_modules` (`src/sim_io.zig` and `src/sbpp.zig`) may use OS APIs such as `std.posix` or `std.process` outside tests.
+- **OS access is sealed in `src/`:** Among `src/` modules, only those in `sealed_os_modules` (`src/sim_io.zig` and `src/sbpp.zig`) may use OS APIs such as `std.posix` or `std.process` outside tests. This rule does not cover `tools/` and `examples/`, which may use OS APIs outside tests.
 - **Pure modules stay freestanding:** List each new pure `src/` module in `pure_freestanding_paths` in `build.zig`. `zig build check-pure-freestanding` compiles them.
 - **Test steps are listed twice:** When you add a `src/` module, update `module_test_specs` in both `build.zig` and `tools/audit_tool.zig`. The second list maps files to steps for `audit-map`.
 - **Saved formats are versioned:** SBTR traces, SBPP frames, replay files, verdicts, and schedule descriptors are read back later. Do not change a format without changing its version.

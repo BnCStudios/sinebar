@@ -19,7 +19,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 
 **Explore states**
 
-* Visit every reachable state and check `inv_*` invariants with `BfsModelChecker`.
+* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. The search is exhaustive only when it completes within its depth and state limits.
 * Check each step against the one before it with `checkTransition`.
 * Find deadlocks and livelocks.
 * Prove that milestones happen with `sometimes_*` and `reachable_*` properties.
@@ -125,7 +125,7 @@ Run it with `zig build audit -Denable-audit=true`. `b.lazyDependency` also works
 * **`addFastTest`:** Builds one Debug test binary. Every entry in `.filters` must match a test.
 * **`addContractAudit`:** Compiles `.freestanding_modules` for freestanding targets. For 32-bit, set `.freestanding_targets = &sinebar_build.default_32bit_freestanding_targets`.
 * **`addAttestedContractAudit`:** Does the same and returns a module that proves it. Import it as `freestanding_attestation` and pass it to `sinebar.verifyAttestedContract`. A module that was not compiled gives `error.FreestandingNotAttested`.
-* **`addCAbiAudit`:** Checks a static library's `.symbols`, C `.header`, prototypes, struct layouts, and shared-library linking. List intentional extras in `.allowed_unlisted_exports` and types it cannot compare in `.unverified_signatures`. It rejects `.c_flags` that change type layouts, such as `-fshort-enums`.
+* **`addCAbiAudit`:** Checks a static library's `.symbols` and shared-library linking. Prototype and struct layout checks against the C header run only when `.header` is non-null. List intentional extras in `.allowed_unlisted_exports` and functions whose signatures it cannot compare in `.unverified_signatures`. It rejects `.c_flags` that change type layouts, such as `-fshort-enums`.
 * **`addNoCommentsAudit`:** Fails on any Zig comment in `.paths`. Permit some with `.allow = .{ .safety = true, .doc_comments = true, .zig_fmt = true }`.
 
 ## Running one scenario and replaying its file
@@ -237,7 +237,7 @@ var scratch: [history.len]Checker.Frame = undefined;
 const status = Checker.check(initial, &history, &scratch, 100_000);
 ```
 
-Supply completed operations in call order, with one scratch frame each. Up to 64 operations may overlap in one group. The last argument limits calls to `Spec.step`. On `.linearizable`, each frame's `chosen` field gives the serial order. Only `.not_linearizable` disproves a history, so handle the other statuses separately.
+Supply completed operations in call order, with one scratch frame each. Each connected overlap group may hold up to 64 operations, even if fewer overlap at any instant. The last argument limits calls to `Spec.step`. On `.linearizable`, each frame's `chosen` field gives the serial order. Only `.not_linearizable` disproves a history, so handle the other statuses separately.
 
 ## License
 
