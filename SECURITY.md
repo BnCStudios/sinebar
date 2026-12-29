@@ -23,7 +23,7 @@ Sinebar is a zero-dependency Zig deterministic verification, simulation, and shr
 
 Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
 
-Instead, report vulnerabilities privately using **[GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/sinebar/security/advisories/new)**.
+Instead, report vulnerabilities privately using **[GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/sinebar/security/advisories/new)**.
 
 When submitting a report, please include:
 
