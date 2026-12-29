@@ -76,7 +76,7 @@ zig build audit
 Fetch a pinned commit or tag once:
 
 ```bash
-zig fetch --save=sinebar git+https://github.com/William-BnCRocks/sinebar#<commit-or-tag>
+zig fetch --save=sinebar git+https://github.com/BnCStudios/sinebar#<commit-or-tag>
 ```
 
 Then add `.lazy = true` to the generated `build.zig.zon` entry, and keep any `zig-pkg/` directory out of git. Builds that leave the audit option off never download Sinebar:
