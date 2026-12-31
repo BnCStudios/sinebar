@@ -1277,3 +1277,91 @@ test "every allocation failure in verify and auto shrink is leak free" {
     try testing.checkAllAllocationFailures(testing.allocator, exerciseWalks, .{});
     try testing.checkAllAllocationFailures(testing.allocator, exerciseTriggerShrink, .{});
 }
+
+const Valve = struct {
+    level: u8 = 0,
+
+    fn fill(self: *Valve) void {
+        self.level += 1;
+    }
+
+    fn drain(self: *Valve) void {
+        self.level = 0;
+    }
+
+    fn hasRoom(self: *const Valve) bool {
+        return self.level < 3;
+    }
+
+    fn neverFills(_: *const Valve) bool {
+        return false;
+    }
+
+    fn inBounds(self: *const Valve) bool {
+        return self.level <= 3;
+    }
+
+    fn drainedWhenFull(before: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+        return action == .drain and before.level == 3 and after != null;
+    }
+};
+
+const ValveAction = enum { fill, drain };
+
+fn ValveModel(comptime fill_guard: fn (*const Valve) bool) type {
+    return verify.model(.{
+        .name = "valve",
+        .State = Valve,
+        .Action = ValveAction,
+        .init = Valve{},
+        .transitions = .{
+            .fill = .{ .requires = fill_guard, .apply = Valve.fill },
+            .drain = Valve.drain,
+        },
+        .invariants = .{ .in_bounds = Valve.inBounds },
+        .sites = .{ .drained_when_full = Valve.drainedWhenFull },
+    });
+}
+
+test "verify planted bug: a guard that is never true makes the invariant pass vacuous, and that fails" {
+    var proved = try verify.verify(ValveModel(Valve.hasRoom), testing.allocator, .{});
+    defer proved.deinit(testing.allocator);
+    try proved.assertProved();
+
+    var vacuous = try verify.verify(ValveModel(Valve.neverFills), testing.allocator, .{});
+    defer vacuous.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.vacuous, vacuous.outcome);
+    try testing.expectError(error.RequiredSiteUnreached, vacuous.expectNoFailure());
+    try testing.expectError(error.RequiredSiteUnreached, vacuous.assertProved());
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try vacuous.writeSummary(&writer);
+    try testing.expect(std.mem.find(u8, writer.buffered(), "unreached required site: drained_when_full") != null);
+}
+
+test "verify: assertProved rejects bounded searches, random walks, and unsound symmetry" {
+    var bounded = try verify.verify(Counter, testing.allocator, .{ .max_depth = 1 });
+    defer bounded.deinit(testing.allocator);
+    try bounded.expectNoFailure();
+    try testing.expectError(error.ExplorationTruncated, bounded.assertProved());
+
+    var walked = try verify.verifyWalks(ValveModel(Valve.hasRoom), testing.allocator, .{ .runs = 2 });
+    defer walked.deinit(testing.allocator);
+    try testing.expectError(error.ExplorationTruncated, walked.assertProved());
+
+    const Base = ValveModel(Valve.hasRoom);
+    const Unsound = struct {
+        pub const State = Base.State;
+        pub const Action = Base.Action;
+        pub const name = Base.name;
+        pub const action_domain = Base.action_domain;
+        pub const init = Base.init;
+        pub const actions = Base.actions;
+        pub const step = Base.step;
+        pub const checkInvariants = Base.checkInvariants;
+        pub fn canonicalize(state: *State) void {
+            state.level = @min(state.level, 2);
+        }
+    };
+    try testing.expectError(error.UnsoundSymmetry, verify.verify(Unsound, testing.allocator, .{}));
+}

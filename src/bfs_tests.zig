@@ -2353,3 +2353,201 @@ test "bfs: result JSON embeds a counterexample trace that replays to the same in
     try clean.writeJson(&out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"counterexample_trace\":null") != null);
 }
+
+const LeaseAction = enum { grant, expire };
+
+fn LeaseModel(comptime guard_is_live: bool) type {
+    return struct {
+        pub const State = struct { held: bool = false, grants: u8 = 0 };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn actions(state: *const State, out: []LeaseAction) []const LeaseAction {
+            out[0..2].* = .{ .grant, .expire };
+            if (!guard_is_live and state.held) return out[1..2];
+            return out[0..2];
+        }
+
+        pub fn step(state: *State, action: LeaseAction) bool {
+            switch (action) {
+                .grant => {
+                    if (state.held) return false;
+                    state.held = true;
+                    state.grants = (state.grants + 1) % 4;
+                },
+                .expire => state.held = false,
+            }
+            return true;
+        }
+
+        fn refusedDoubleGrant(before: *const State, action: LeaseAction, after: ?*const State) bool {
+            return before.held and action == .grant and after == null;
+        }
+
+        fn expiredWhileHeld(before: *const State, action: LeaseAction, after: ?*const State) bool {
+            return before.held and action == .expire and !after.?.held;
+        }
+
+        pub const required_sites = .{
+            .refused_double_grant = refusedDoubleGrant,
+            .expired_while_held = expiredWhileHeld,
+        };
+    };
+}
+
+test "bfs: assertProved accepts only complete searches" {
+    const alloc = std.testing.allocator;
+    const Checker = BfsModelChecker(LeaseModel(true), LeaseAction);
+
+    var full = try Checker.check(alloc, .{});
+    defer full.deinit(alloc);
+    try std.testing.expectEqual(bfs.Proof.proved, full.proof());
+    try full.assertProved();
+
+    for ([_]Checker.Config{
+        .{ .max_depth = 2 },
+        .{ .max_states = 4 },
+        .{ .max_depth = 2, .min_depth_reached = 3 },
+    }) |cut| {
+        var bounded = try Checker.check(alloc, cut);
+        defer bounded.deinit(alloc);
+        try bounded.expectAllPropertiesReached();
+        try std.testing.expectEqual(bfs.Proof.bounded, bounded.proof());
+        try std.testing.expectError(error.ExplorationTruncated, bounded.assertProved());
+    }
+
+    for (std.enums.values(BfsStatus)) |status| {
+        const result: Checker.Result = .{ .status = status, .explored_states = 1, .explored_transitions = 1, .max_depth_reached = 1 };
+        try std.testing.expectEqual(status == .completed, if (result.assertProved()) true else |_| false);
+    }
+}
+
+test "bfs planted bug: a guard that the model never exercises leaves its required site unreached" {
+    const alloc = std.testing.allocator;
+
+    var live = try BfsModelChecker(LeaseModel(true), LeaseAction).check(alloc, .{});
+    defer live.deinit(alloc);
+    try live.assertProved();
+    try std.testing.expectEqual(@as(usize, 2), live.properties_total);
+    const witness = live.propertyWitness("refused_double_grant").?;
+    try std.testing.expectEqual(@as(usize, 2), witness.steps.len);
+    const replay = replayTrace(LeaseModel(true), LeaseAction, witness.steps, .{});
+    try std.testing.expectEqual(BfsStatus.rejected_step, replay.status);
+    try std.testing.expectEqual(@as(?usize, 1), replay.failed_step_index);
+
+    var vacuous = try BfsModelChecker(LeaseModel(false), LeaseAction).check(alloc, .{});
+    defer vacuous.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsatisfied_property, vacuous.status);
+    try std.testing.expectEqualStrings("refused_double_grant", vacuous.unreached_property.?);
+    try std.testing.expectEqual(bfs.Proof.vacuous, vacuous.proof());
+    try std.testing.expectError(error.RequiredSiteUnreached, vacuous.assertProved());
+}
+
+const VaultAction = enum { fill_left, fill_right, open };
+const VaultState = struct { slots: [2]u8 = .{ 0, 0 }, open: bool = false };
+
+fn VaultModel(comptime opening_level: u8) type {
+    return struct {
+        pub const State = VaultState;
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.open;
+        }
+
+        pub fn actions(_: *const State, out: []VaultAction) []const VaultAction {
+            out[0..3].* = .{ .fill_left, .fill_right, .open };
+            return out[0..3];
+        }
+
+        pub fn step(state: *State, action: VaultAction) bool {
+            switch (action) {
+                .fill_left => state.slots[0] = @min(state.slots[0] + 1, 2),
+                .fill_right => state.slots[1] = @min(state.slots[1] + 1, 2),
+                .open => {
+                    if (!std.mem.eql(u8, &state.slots, &.{ 0, opening_level })) return false;
+                    state.open = true;
+                },
+            }
+            return true;
+        }
+
+        pub fn inv_stays_shut(state: *const State) bool {
+            return !state.open;
+        }
+    };
+}
+
+fn ReducedVault(comptime opening_level: u8, comptime canonical: fn (*VaultState) void) type {
+    const Base = VaultModel(opening_level);
+    return struct {
+        pub const State = Base.State;
+        pub const init = Base.init;
+        pub const isTerminal = Base.isTerminal;
+        pub const actions = Base.actions;
+        pub const step = Base.step;
+        pub const inv_stays_shut = Base.inv_stays_shut;
+        pub const canonicalize = canonical;
+    };
+}
+
+fn sortVault(state: *VaultState) void {
+    hash_mod.sortCanonicalPool(u8, &state.slots);
+}
+
+fn swapVault(state: *VaultState) void {
+    std.mem.swap(u8, &state.slots[0], &state.slots[1]);
+}
+
+test "bfs planted bug: an unsound canonicalize that would hide a violation is caught before the merge" {
+    const alloc = std.testing.allocator;
+
+    var unreduced = try BfsModelChecker(VaultModel(1), VaultAction).check(alloc, .{});
+    defer unreduced.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, unreduced.status);
+
+    var merged = try BfsModelChecker(ReducedVault(1, sortVault), VaultAction).check(alloc, .{});
+    defer merged.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsound_symmetry, merged.status);
+    try std.testing.expectEqualStrings(bfs.canonicalize_successor_mismatch, merged.failed_invariant.?);
+    try std.testing.expectEqual([2]u8{ 0, 1 }, merged.failing_state.?.slots);
+    try std.testing.expectEqual([2]u8{ 1, 0 }, merged.merged_state.?.slots);
+    try std.testing.expectError(error.UnsoundSymmetry, merged.assertProved());
+    const replay = replayTrace(VaultModel(1), VaultAction, merged.counterexample, .{});
+    try std.testing.expect(hash_mod.canonicalEql(merged.failing_state.?, replay.final_state));
+
+    const Swapped = ReducedVault(1, swapVault);
+    var unstable = try BfsModelChecker(Swapped, VaultAction).check(alloc, .{});
+    defer unstable.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsound_symmetry, unstable.status);
+    try std.testing.expectEqualStrings(bfs.canonicalize_not_idempotent, unstable.failed_invariant.?);
+    const unstable_replay = replayTrace(Swapped, VaultAction, unstable.counterexample, .{});
+    try std.testing.expectEqual(BfsStatus.unsound_symmetry, unstable_replay.status);
+}
+
+test "bfs: the symmetry certificate looks one step ahead, so it misses an asymmetry two steps past a merge" {
+    const alloc = std.testing.allocator;
+
+    var unreduced = try BfsModelChecker(VaultModel(2), VaultAction).check(alloc, .{});
+    defer unreduced.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.safety_violation, unreduced.status);
+
+    var reduced = try BfsModelChecker(ReducedVault(2, sortVault), VaultAction).check(alloc, .{});
+    defer reduced.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, reduced.status);
+}
+
+test "bfs: the symmetry certificate frees its buffers on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var result = try BfsModelChecker(ReducedVault(1, sortVault), VaultAction).check(allocator, .{ .record_witness_corpus = true });
+            defer result.deinit(allocator);
+            try std.testing.expectEqual(BfsStatus.unsound_symmetry, result.status);
+        }
+    }.run, .{});
+}

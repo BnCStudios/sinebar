@@ -70,7 +70,24 @@ const bfs_passing = scenario.bfsScenario("counter/bfs-bounded", Counter(1000), .
 const shadow_failing = scenario.shadowScenario("counter/shadow", Counter(std.math.maxInt(u32)), LeakySut, .{
     .shadow = .{ .seed = 77, .initial_wall_ns = -5 },
 });
-const all = [_]scenario.Scenario{ bfs_failing, bfs_passing, shadow_failing };
+const Unhit = Counter(1000);
+const VacuousCounter = struct {
+    pub const State = Unhit.State;
+    pub const Action = Unhit.Action;
+    pub const name = Unhit.name;
+    pub const action_domain = Unhit.action_domain;
+    pub const init = Unhit.init;
+    pub const actions = Unhit.actions;
+    pub const step = Unhit.step;
+
+    fn never(_: *const State, _: scenario_action, _: ?*const State) bool {
+        return false;
+    }
+
+    pub const required_sites = .{ .never_hit = never };
+};
+const bfs_vacuous = scenario.bfsScenario("counter/bfs-vacuous", VacuousCounter, .{ .max_depth = 3 });
+const all = [_]scenario.Scenario{ bfs_failing, bfs_passing, bfs_vacuous, shadow_failing };
 
 fn runOnce(target: scenario.Scenario, options: scenario.RunOptions) ![]u8 {
     var log: std.Io.Writer.Discarding = .init(&.{});
@@ -182,6 +199,7 @@ test "scenario: the command line runs exactly one scenario and round-trips its r
     try expectCli(host, &.{ "--test", "counter/bfs", "--out", "f" }, .counterexample, "scenarios_run=1");
     try expectCli(host, &.{ "--replay", "f" }, .ok, "verdict=verbatim");
     try expectCli(host, &.{ "--test", "counter/bfs-bounded" }, .ok, "outcome=bound_reached");
+    try expectCli(host, &.{ "--test", "counter/bfs-vacuous" }, .vacuous, "unreached required site: never_hit");
     try expectCli(host, &.{ "--test", "counter/shadow", "--seed", "9", "--out", "f" }, .counterexample, "seed=0x");
     std.mem.replaceScalar(u8, stored.items, 'j', 'k');
     try expectCli(host, &.{ "--test", "counter" }, .usage, "similar: counter/bfs\n");
