@@ -24,7 +24,8 @@ journal, which writes, so do that on a copy or a snapshot.
 The whole log is checked before the first write. TARGET must not be a symbolic
 link, must keep its path during the replay, and must not share storage with LOG
 through a hard link or a loop device. It is locked with flock when available.
-Run as root to identify loop devices whose backing file has moved or is hidden.
+Execution is refused if the backing file of any attached loop device cannot be
+identified, for example because it was deleted or because losetup needs root.
 
 A replay point includes its own entry. Text logs hold no data, so they cannot be
 executed. Execution needs GNU coreutils and util-linux, plus write access to
@@ -116,7 +117,7 @@ storage_of() {
 }
 
 list_loops() {
-  local rows row name devno ino path major minor backing
+  local rows row name devno ino path major minor inode backing
   loop_devices=()
   loop_backings=()
   rows=$(losetup --list --noheadings --raw --output NAME,BACK-MAJ:MIN,BACK-INO,BACK-FILE) || die "cannot list loop devices"
@@ -127,13 +128,14 @@ list_loops() {
     devno=${BASH_REMATCH[2]//\\x20/}
     ino=${BASH_REMATCH[3]//\\x20/}
     printf -v path %b "${BASH_REMATCH[4]}"
-    backing=
-    if [ -n "$devno" ] && [ -n "$ino" ]; then
-      major=${devno%:*}
-      minor=${devno#*:}
-      backing="file:$(((major & 0xfff) << 8 | minor & 0xff | (minor & ~0xff) << 12 | (major & ~0xfff) << 32)):$ino "
-    fi
-    if [ -e "$path" ]; then backing+=$(storage_of "$path") || exit 1; fi
+    [[ "$devno" =~ ^[0-9]+:[0-9]+$ && "$ino" =~ ^[0-9]+$ ]] ||
+      die "cannot identify the backing file of loop device $name; try as root"
+    major=${devno%:*}
+    minor=${devno#*:}
+    inode=$(((major & 0xfff) << 8 | minor & 0xff | (minor & ~0xff) << 12 | (major & ~0xfff) << 32)):$ino
+    [ "$(stat -Lc %d:%i -- "$path" 2> /dev/null)" = "$inode" ] ||
+      die "cannot resolve the backing path of loop device $name: $path"
+    backing="file:$inode $(storage_of "$path")" || exit 1
     if [ -b "$name" ]; then name=$(storage_of "$name"); else name="loop:$name "; fi
     loop_devices+=("$name")
     loop_backings+=("$backing")
@@ -287,7 +289,7 @@ replay_text() {
 }
 
 replay_binary() {
-  local version log_sectors at=1 index sector count _data_len
+  local version log_sectors at=1 index sector count data_len
   read -r _ version total <<< "$(read_fields 0 24 u8 | tr '\n' ' ')"
   sector_size=$(read_fields 24 4 u4 | tr -d ' ')
   [ "$version" = 1 ] || die "unsupported log version: ${version:-none}"
@@ -300,9 +302,12 @@ replay_binary() {
   if [ "$execute" -eq 1 ]; then target_sectors=$(($(size_of "$pinned_target") / sector_size)); fi
   for ((index = 0; index < total; index++)); do
     ((at < log_sectors)) || die "entry $index: log is truncated"
-    read -r sector count flags _data_len <<< "$(read_fields $((at * sector_size)) 32 u8 | tr '\n' ' ')"
+    read -r sector count flags data_len <<< "$(read_fields $((at * sector_size)) 32 u8 | tr '\n' ' ')"
     is_number "$count" || die "entry $index: sector out of range"
     [[ "$flags" =~ ^[0-9]{1,2}$ ]] && ((flags < 32)) || die "entry $index: unknown flags: $flags"
+    if ((flags & 8)); then
+      is_number "$data_len" && ((data_len <= sector_size - 32)) || die "entry $index: mark data does not fit in its sector"
+    fi
     at=$((at + 1))
     if ((!(flags & 4))); then
       ((count <= log_sectors - at)) || die "entry $index: log is truncated"

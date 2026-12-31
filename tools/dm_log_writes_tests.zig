@@ -78,6 +78,7 @@ fn parseBinary(arena: std.mem.Allocator, image: []const u8) ParseError![]Entry {
             .flags = @bitCast(std.mem.readInt(u64, header[16..24], .little)),
         };
         if (entry.flags.unknown != 0) return error.BadFlags;
+        if (entry.flags.MARK and std.mem.readInt(u64, header[24..32], .little) > sector_size - header_len) return error.BadHeader;
         at += sector_size;
         if (entry.dataSectors() > (image.len - at) / sector_size) return error.Truncated;
         at += @intCast(entry.dataSectors() * sector_size);
@@ -163,6 +164,8 @@ const Harness = struct {
         var self: Harness = .{ .tmp = std.testing.tmpDir(.{}), .arena = .init(std.testing.allocator) };
         errdefer self.deinit();
         try self.write("replay.sh", script);
+        try self.tmp.dir.createDirPath(std.testing.io, "bin");
+        try self.write("bin/losetup", "#!/usr/bin/env bash\n");
         return self;
     }
 
@@ -372,25 +375,89 @@ test "dm-log-writes script refuses a hard link to the log or to a loop device's 
     try harness.tmp.dir.deleteFile(std.testing.io, "target");
     try harness.write("disk image", &blank_target);
     try harness.tmp.dir.hardLink("disk image", harness.tmp.dir, "target", std.testing.io, .{});
-    try harness.tmp.dir.createDirPath(std.testing.io, "bin");
-    for ([_][]const u8{
-        \\#!/usr/bin/env bash
-        \\path="$PWD/disk image"
-        \\printf '/dev/loop-test   %s\n' "${path// /\\x20}"
-        \\
-        ,
-        \\#!/usr/bin/env bash
-        \\read -r dev ino <<< "$(stat -c '%d %i' 'disk image')"
-        \\major=$((dev >> 8 & 0xfff | dev >> 32 & ~0xfff))
-        \\minor=$((dev & 0xff | dev >> 12 & 0xffffff00))
-        \\printf '/dev/loop-test %d:%d %d /moved\\x20(deleted)\n' "$major" "$minor" "$ino"
-        \\
-    }) |losetup| {
-        try harness.write("bin/losetup", losetup);
-        try harness.expectRun(&execute_args, 1, "", "target is attached to a loop device");
-        try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("disk image"));
-    }
+    try harness.write("bin/losetup", fake_losetup ++ "row 'disk image' \"$PWD/disk image\"\n");
+    try harness.expectRun(&execute_args, 1, "", "target is attached to a loop device");
+    try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("disk image"));
     try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+}
+
+const fake_losetup =
+    \\#!/usr/bin/env bash
+    \\row() {
+    \\  read -r dev ino <<< "$(stat -c '%d %i' "$1")"
+    \\  major=$((dev >> 8 & 0xfff | dev >> 32 & ~0xfff))
+    \\  minor=$((dev & 0xff | dev >> 12 & 0xffffff00))
+    \\  printf '/dev/loop-test %d:%d %d %s\n' "$major" "$minor" "$ino" "${2// /\\x20}"
+    \\}
+    \\
+;
+
+test "dm-log-writes script refuses to execute when a loop device's backing is unknown" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var harness: Harness = try .init();
+    defer harness.deinit();
+    const arena = harness.arena.allocator();
+    try harness.write("log", try encodeBinary(arena, try parseText(arena, sample_text)));
+    try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+    try harness.write("target", &blank_target);
+    try harness.write("other image", "");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "printf '/dev/loop-test   %s\\n' \"$PWD/log\"\n", "cannot identify the backing file" },
+        .{ "printf '/dev/loop-test 7:1  %s\\n' \"$PWD/log\"\n", "cannot identify the backing file" },
+        .{ "printf '/dev/loop-test  12 %s\\n' \"$PWD/log\"\n", "cannot identify the backing file" },
+        .{ "printf '/dev/loop-test 0:5 12 /dev/loop-gone\\\\x20(deleted)\\n'\n", "cannot resolve the backing path" },
+        .{ "row 'other image' \"$PWD/check\"\n", "cannot resolve the backing path" },
+        .{ "row 'other image' \"$PWD/other image\"\nprintf '/dev/loop-next   /hidden\\n'\n", "cannot identify the backing file" },
+    }) |case| {
+        try harness.write("bin/losetup", try std.mem.concat(arena, u8, &.{ fake_losetup, case[0] }));
+        try harness.expectRun(&execute_args, 1, "", case[1]);
+        try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("target"));
+        try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+    }
+    try harness.expectRun(&.{"log"}, 0, sample_plan, "");
+
+    try harness.write("bin/losetup", fake_losetup ++ "row 'other image' \"$PWD/other image\"\n");
+    try harness.expectRun(&execute_args, 0, sample_plan, "");
+}
+
+test "dm-log-writes script and parser reject mark data that does not fit in its sector" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const image = try encodeBinary(arena_state.allocator(), &.{
+        .{ .sector = 0, .nr_sectors = 1, .flags = .{ .FUA = true } },
+        .{ .sector = 0, .nr_sectors = 0, .flags = .{ .MARK = true } },
+    });
+    const data_len = image[image.len - sector_size + 24 ..][0..8];
+    const plan = "point=1 entries=1 kind=FUA\n";
+    for ([_]struct { u64, bool }{
+        .{ 0, true },
+        .{ 480, true },
+        .{ 481, false },
+        .{ std.math.maxInt(u64), false },
+    }) |case| {
+        std.mem.writeInt(u64, data_len, case[0], .little);
+        if (case[1]) {
+            _ = try parseBinary(arena_state.allocator(), image);
+        } else {
+            try std.testing.expectError(error.BadHeader, parseBinary(arena_state.allocator(), image));
+        }
+        if (builtin.os.tag != .linux) continue;
+        var harness: Harness = try .init();
+        defer harness.deinit();
+        try harness.write("log", image);
+        try harness.write("target", &blank_target);
+        try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+        if (case[1]) {
+            try harness.expectRun(&.{"log"}, 0, plan ++ "points=1 entries=2\n", "");
+            try harness.expectRun(&execute_args, 0, plan ++ "points=1 entries=2\n", "");
+        } else {
+            const message = "entry 1: mark data does not fit in its sector";
+            try harness.expectRun(&.{"log"}, 1, plan, message);
+            try harness.expectRun(&execute_args, 1, "", message);
+            try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("target"));
+            try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+        }
+    }
 }
 
 test "dm-log-writes script checks the whole log before it writes to the target" {
