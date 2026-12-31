@@ -588,7 +588,6 @@ fn refusedActions(comptime Model: type, comptime Action: type, state: *const Mod
 pub fn SiteCoverage(comptime Model: type, comptime Action: type) type {
     comptime validateRequiredSites(Model, Action);
     const names = requiredSiteNames(Model);
-    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     return struct {
         const Self = @This();
 
@@ -600,11 +599,6 @@ pub fn SiteCoverage(comptime Model: type, comptime Action: type) type {
             inline for (names, 0..) |name, idx| {
                 if (@field(Model.required_sites, name)(before, action, after)) self.reached[idx] = true;
             }
-        }
-
-        pub fn observeRefusals(self: *Self, state: *const Model.State) void {
-            var actions_buf: [max_actions_per_state]Action = undefined;
-            for (refusedActions(Model, Action, state, &actions_buf)) |action| self.observeStep(state, action, null);
         }
 
         pub fn unreachedSite(self: *const Self) ?[]const u8 {
@@ -1013,6 +1007,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const property_count = state_property_count + site_names.len;
     const property_names = propertyDeclNames(Model) ++ site_names[0..site_names.len].*;
     const has_canonicalize = hasCanonicalize(Model);
+    const can_merge_distinct = has_canonicalize or !hash_mod.isLosslessType(State);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     const no_parent: u32 = std.math.maxInt(u32);
@@ -1108,7 +1103,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
         const SymmetryCertifier = struct {
             compare_progress: bool,
-            merges: usize = 0,
             pruned: std.ArrayList(Successor) = .empty,
             kept: std.ArrayList(Successor) = .empty,
 
@@ -1143,7 +1137,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 pruned: *const State,
                 kept: *const State,
             ) error{OutOfMemory}!bool {
-                if (hash_mod.canonicalEql(pruned.*, kept.*)) return true;
                 try self.collect(allocator, pruned, &self.pruned);
                 try self.collect(allocator, kept, &self.kept);
                 const rest = self.kept.items;
@@ -1154,7 +1147,6 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     } else return false;
                     std.mem.swap(Successor, &rest[matched], &rest[found]);
                 }
-                self.merges += 1;
                 return true;
             }
         };
@@ -1730,6 +1722,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var action_coverage: ActionCoverage(Action) = .{};
             var max_depth_reached: u32 = 0;
             var had_unexplored_successor = false;
+            var symmetry_merges: usize = 0;
 
             while (queue_head < visited.count()) : (queue_head += 1) {
                 const curr_idx: u32 = @intCast(queue_head);
@@ -1982,10 +1975,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                     const existing = visited.getIndexContext(next_key, .{});
                     const already_visited = existing != null;
-                    if (comptime has_canonicalize) {
-                        if (existing) |kept_idx| {
-                            const kept_state = visited.values()[kept_idx].concrete_state;
-                            if (!next_is_terminal and !try certifier.mayMerge(allocator, &next_state, &kept_state)) {
+                    if (comptime can_merge_distinct) {
+                        if (existing) |kept_idx| merge: {
+                            const kept_state = ConcreteStateAccess.get(visited.keys(), visited.values(), kept_idx);
+                            if (hash_mod.concreteEql(next_state, kept_state)) break :merge;
+                            symmetry_merges += 1;
+                            if (has_canonicalize and !next_is_terminal and !try certifier.mayMerge(allocator, &next_state, &kept_state)) {
                                 const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
                                 errdefer if (trace_steps.len > 0) allocator.free(trace_steps);
                                 const owned_corpus = try finalizeCorpus(allocator, &corpus, config.record_witness_corpus, config.initial_state != null);
@@ -2165,7 +2160,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             return .{
                 .status = final_status,
                 .max_cost_reached = peak,
-                .symmetry_merges = certifier.merges,
+                .symmetry_merges = symmetry_merges,
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,

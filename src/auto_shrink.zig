@@ -370,7 +370,6 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             }
 
             pub fn observe(self: *@This(), state: *const Runner.State) void {
-                self.sites.observeRefusals(state);
                 self.boundary.observe(state);
             }
 

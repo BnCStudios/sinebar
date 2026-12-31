@@ -575,8 +575,22 @@ pub const CrashState = struct {
         return dispositionAt(self.log.items(), op_idx, self.durable_prefix_len);
     }
 
-    pub fn durableOps(self: *const CrashState) []const CrashOp {
-        return self.log.items()[0..self.durable_prefix_len];
+    pub const DurableOpIterator = struct {
+        state: *const CrashState,
+        cursor: usize = 0,
+
+        pub fn next(self: *DurableOpIterator) ?CrashOp {
+            while (self.cursor < self.state.durable_prefix_len) {
+                const idx = self.cursor;
+                self.cursor += 1;
+                if (self.state.isOpDurable(idx)) return self.state.log.items()[idx];
+            }
+            return null;
+        }
+    };
+
+    pub fn durableOps(self: *const CrashState) DurableOpIterator {
+        return .{ .state = self };
     }
 
     pub fn pendingOps(self: *const CrashState) []const CrashOp {
@@ -1752,6 +1766,39 @@ test "CrashOracle planted bug: a write lost to a failed fsync never comes back, 
         try std.testing.expectEqual([2][2]bool{ .{ true, false }, .{ true, false } }, probe.seen[0]);
         try std.testing.expectEqual([2][2]bool{ .{ true, true }, .{ false, false } }, probe.seen[1]);
     }
+}
+
+test "CrashOracle planted bug: durableOps leaves out writes that were lost or never synced" {
+    var ops_storage: [8]CrashOp = undefined;
+    var payload_storage: [64]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+    try log.recordWriteTagged(1, "wal", 0, "lost", 1);
+    try log.recordWriteTagged(2, "other", 0, "pending", 2);
+    try log.recordFsyncFailed(1, "wal");
+    try log.recordFsync(1, "wal");
+    try log.recordWriteTagged(1, "wal", 0, "kept", 3);
+    try log.recordFsync(1, "wal");
+
+    const Probe = struct {
+        last_tags: [4]u32 = @splat(0),
+        last_writes: usize = 0,
+
+        fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
+            self.last_writes = 0;
+            var count: usize = 0;
+            var it = state.durableOps();
+            while (it.next()) |op| {
+                count += 1;
+                if (op.kind != .write) continue;
+                self.last_tags[self.last_writes] = op.tag;
+                self.last_writes += 1;
+            }
+            return if (count == state.durable_count) .ok else .{ .invariant_failed = "durable_count_mismatch" };
+        }
+    };
+    var probe: Probe = .{};
+    try std.testing.expect(CrashOracle.run(&log, .{ .enable_reorders = false }, &probe, Probe.check).passed());
+    try std.testing.expectEqualSlices(u32, &.{3}, probe.last_tags[0..probe.last_writes]);
 }
 
 test "CrashOracle: a rename is lost when either directory sync fails, and durable only when both succeed" {

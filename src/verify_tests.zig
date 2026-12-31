@@ -1464,6 +1464,65 @@ test "verifyWalks planted bug: a required site that no walk reaches is vacuous, 
     try testing.expectEqualStrings("accepted_when_full", refused.unreached_site.?);
 }
 
+test "verifyWalks planted bug: a refusal that was never called does not reach its site" {
+    const Never = struct {
+        var refused_calls: usize = 0;
+
+        fn never(_: *const Valve) bool {
+            return false;
+        }
+
+        fn refusedFill(_: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+            return action == .fill and after == null;
+        }
+    };
+    const Model = verify.model(.{
+        .State = Valve,
+        .Action = ValveAction,
+        .init = Valve{},
+        .transitions = .{
+            .fill = .{ .requires = Never.never, .apply = Valve.fill },
+            .drain = Valve.drain,
+        },
+        .invariants = .{ .in_bounds = Valve.inBounds },
+        .sites = .{ .refused_fill = Never.refusedFill },
+    });
+    const CountingSut = struct {
+        inner: verify.ModelSut(Model),
+
+        pub fn init() @This() {
+            return .{ .inner = .init() };
+        }
+
+        pub fn step(self: *@This(), action: ValveAction) verify.PreconditionError!void {
+            Never.refused_calls += @intFromBool(action == .fill);
+            return self.inner.step(action);
+        }
+
+        pub fn projectToModel(self: *const @This()) Valve {
+            return self.inner.projectToModel();
+        }
+    };
+
+    var outcomes: [2]bool = @splat(false);
+    for (0..32) |seed| {
+        Never.refused_calls = 0;
+        var report = try verify.verifyShadow(Model, CountingSut, testing.allocator, .{ .seed = seed, .runs = 1, .steps_per_run = 1 });
+        defer report.deinit(testing.allocator);
+        const called = Never.refused_calls > 0;
+        outcomes[@intFromBool(called)] = true;
+        if (called) {
+            try testing.expectEqual(verify.Outcome.bound_reached, report.outcome);
+            try report.expectNoFailure();
+        } else {
+            try testing.expectEqual(verify.Outcome.vacuous, report.outcome);
+            try testing.expectEqualStrings("refused_fill", report.unreached_site.?);
+            try testing.expectError(error.RequiredSiteUnreached, report.expectNoFailure());
+        }
+    }
+    try testing.expectEqual([2]bool{ true, true }, outcomes);
+}
+
 test "verifyWalks collects required sites across walks" {
     const Split = SiteValve(.{ .first_fill = ValveSites.firstFill, .first_drain = ValveSites.firstDrain }, Valve.neverFills);
     var one = try verify.verifyWalks(Split, testing.allocator, .{ .runs = 1, .steps_per_run = 1 });

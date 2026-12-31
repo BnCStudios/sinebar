@@ -245,7 +245,7 @@ Supply operations in call order, with one scratch frame each. An overlap group m
 ## Proofs, symmetry, liveness, and power loss
 
 * **Proofs:** `assertProved` needs a complete search that hit every `required_sites` entry, a `fn (*const State, Action, ?*const State) bool` whose last argument is null for a refused action.
-* **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. It checks one step ahead only, so `assertProved` rejects merged searches.
+* **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. `assertProved` rejects searches where it or a `canonicalView` merged states.
 * **Liveness:** `.violated` has a `prefix` and a repeating `cycle`, empty in a terminal state. `canonicalize` and `canonicalView` are not allowed.
 * **Power loss:** `atomic_write_bytes` tears one unsynced write per crash state. A failed `fsync` loses its dirty pages even if a retry succeeds; `SimIo.syncs_until_eio` injects one. Rename and sync through one handle, not a nested path.
 

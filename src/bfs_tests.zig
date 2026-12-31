@@ -2552,6 +2552,95 @@ test "bfs planted bug: a merge that hides a deeper violation is never reported a
     try std.testing.expectEqual(@as(i64, @intCast(reduced.symmetry_merges)), parsed.value.object.get("symmetry_merges").?.integer);
 }
 
+const HiddenAction = enum { increment };
+
+const HiddenCounter = struct {
+    pub const State = struct {
+        count: u8 = 0,
+
+        pub fn canonicalView(_: *const @This()) u8 {
+            return 0;
+        }
+    };
+
+    pub fn init() State {
+        return .{};
+    }
+
+    pub fn actions(_: *const State, out: []HiddenAction) []const HiddenAction {
+        out[0] = .increment;
+        return out[0..1];
+    }
+
+    pub fn step(state: *State, _: HiddenAction) void {
+        state.count = @min(state.count + 1, 2);
+    }
+
+    pub fn inv_below_two(state: *const State) bool {
+        return state.count < 2;
+    }
+};
+
+test "bfs planted bug: a canonicalView that hides the violating field is never reported as proved" {
+    const alloc = std.testing.allocator;
+
+    var hidden = try BfsModelChecker(HiddenCounter, HiddenAction).check(alloc, .{});
+    defer hidden.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, hidden.status);
+    try std.testing.expectEqual(@as(usize, 1), hidden.explored_states);
+    try std.testing.expectEqual(@as(usize, 1), hidden.symmetry_merges);
+    try std.testing.expectEqual(bfs.Proof.bounded, hidden.proof());
+    try std.testing.expectError(error.ExplorationTruncated, hidden.assertProved());
+
+    const Canonicalized = struct {
+        pub const State = HiddenCounter.State;
+        pub const init = HiddenCounter.init;
+        pub const actions = HiddenCounter.actions;
+        pub const step = HiddenCounter.step;
+        pub const inv_below_two = HiddenCounter.inv_below_two;
+        pub fn canonicalize(_: *State) void {}
+    };
+    var certified = try BfsModelChecker(Canonicalized, HiddenAction).check(alloc, .{});
+    defer certified.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsound_symmetry, certified.status);
+}
+
+test "bfs planted bug: distinct terminal states that merge are counted, so the search is not proved" {
+    const alloc = std.testing.allocator;
+    const PickAction = enum { left, right };
+    const Pick = struct {
+        pub const State = struct { slots: [2]u8 = .{ 0, 0 } };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return !std.mem.eql(u8, &state.slots, &.{ 0, 0 });
+        }
+
+        pub fn actions(_: *const State, out: []PickAction) []const PickAction {
+            out[0..2].* = .{ .left, .right };
+            return out[0..2];
+        }
+
+        pub fn step(state: *State, action: PickAction) void {
+            state.slots[@backingInt(action)] = 1;
+        }
+
+        pub fn canonicalize(state: *State) void {
+            hash_mod.sortCanonicalPool(u8, &state.slots);
+        }
+    };
+    var result = try BfsModelChecker(Pick, PickAction).check(alloc, .{});
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, result.status);
+    try std.testing.expectEqual(@as(usize, 2), result.explored_states);
+    try std.testing.expectEqual(@as(usize, 1), result.symmetry_merges);
+    try std.testing.expectEqual(bfs.Proof.bounded, result.proof());
+    try std.testing.expectError(error.ExplorationTruncated, result.assertProved());
+}
+
 test "bfs: a canonicalize that merges no distinct states still allows a proof" {
     const alloc = std.testing.allocator;
     const Base = LeaseModel(true);

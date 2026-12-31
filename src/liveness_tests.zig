@@ -406,6 +406,8 @@ test "liveness: a State with a canonicalView at any depth is rejected, because m
         [2]Viewed,
         anyerror!Viewed,
         union(enum) { idle, busy: struct { cells: [1]?Viewed } },
+        union(ViewedTag) { a, b },
+        struct { inner: ?union(ViewedTag) { a: u8, b } },
     }) |StateT| {
         const reason = liveness.unsupportedModelReason(struct {
             pub const State = StateT;
