@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const env = @import("env.zig");
 const crash_oracle = @import("crash_oracle.zig");
 const VirtualClock = env.VirtualClock;
@@ -780,19 +781,36 @@ pub const SimIo = struct {
     ) std.Io.Dir.SymLinkError!void {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
-            try inner.vtable.dirSymLink(inner.userdata, dir, target_path, sym_link_path, flags);
-            if (self.crash_log != null) {
-                var op: crash_oracle.CrashOp = .{
-                    .kind = .create,
-                    .secondary_target_id = self.parentDirId(dir, sym_link_path),
-                };
-                op.setPath(sym_link_path);
-                op.setSecondaryPath(target_path);
-                self.recordCrashOp(op, &.{});
-            }
-            return;
+            return self.symLinkRecorded(inner, builtin.os.tag, dir, target_path, sym_link_path, flags);
         }
         return std.Io.failing.vtable.dirSymLink(std.Io.failing.userdata, dir, target_path, sym_link_path, flags);
+    }
+
+    fn symLinkRecorded(
+        self: *SimIo,
+        inner: std.Io,
+        os_tag: std.Target.Os.Tag,
+        dir: std.Io.Dir,
+        target_path: []const u8,
+        sym_link_path: []const u8,
+        flags: std.Io.Dir.SymLinkFlags,
+    ) std.Io.Dir.SymLinkError!void {
+        inner.vtable.dirSymLink(inner.userdata, dir, target_path, sym_link_path, flags) catch |err| {
+            if (os_tag == .windows and err != error.PathAlreadyExists) {
+                if (self.crash_log) |log| log.recordUnsupportedOp();
+            }
+            return err;
+        };
+        if (self.crash_log != null) {
+            var op: crash_oracle.CrashOp = .{
+                .kind = .create,
+                .secondary_target_id = self.parentDirId(dir, sym_link_path),
+                .is_directory = flags.is_directory,
+            };
+            op.setPath(sym_link_path);
+            op.setSecondaryPath(target_path);
+            self.recordCrashOp(op, &.{});
+        }
     }
 
     fn dirHardLink(
@@ -811,6 +829,7 @@ pub const SimIo = struct {
                     .kind = .create,
                     .target_id = self.parentDirId(old_dir, old_sub_path),
                     .secondary_target_id = self.parentDirId(new_dir, new_sub_path),
+                    .follow_symlinks = options.follow_symlinks,
                 };
                 op.setPath(new_sub_path);
                 op.setSecondaryPath(old_sub_path);
@@ -1978,4 +1997,102 @@ test "SimIo planted bug: symbolic links are recorded, and nested ones fail close
     log.reset();
     try std.testing.expectError(error.PathAlreadyExists, tmp.dir.symLink(io, "data", "link", .{}));
     try std.testing.expectEqual(@as(usize, 0), log.len());
+}
+
+test "SimIo planted bug: hard links that follow a symbolic link leave a different crash record" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [64]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+    (try tmp.dir.createFile(io, "data", .{})).close(io);
+    try tmp.dir.symLink(io, "data", "alias", .{});
+
+    for ([_]bool{ false, true }) |follow| {
+        log.reset();
+        try tmp.dir.hardLink("alias", tmp.dir, "live", io, .{ .follow_symlinks = follow });
+        const stat = try tmp.dir.statFile(io, "live", .{ .follow_symlinks = false });
+        try std.testing.expectEqual(if (follow) std.Io.File.Kind.file else .sym_link, stat.kind);
+        try std.testing.expect(log.isComplete());
+        try std.testing.expectEqual(@as(usize, 1), log.len());
+        try std.testing.expectEqualStrings("alias", log.items()[0].secondaryPath());
+        try std.testing.expectEqual(follow, log.items()[0].follow_symlinks);
+        try tmp.dir.deleteFile(io, "live");
+    }
+}
+
+const ScriptedSymLink = struct {
+    result: std.Io.Dir.SymLinkError!void = {},
+    seen: std.Io.Dir.SymLinkFlags = .{},
+
+    const vtable: std.Io.VTable = blk: {
+        var vt = std.Io.failing.vtable.*;
+        vt.dirSymLink = symLink;
+        break :blk vt;
+    };
+
+    fn symLink(
+        userdata: ?*anyopaque,
+        _: std.Io.Dir,
+        _: []const u8,
+        _: []const u8,
+        flags: std.Io.Dir.SymLinkFlags,
+    ) std.Io.Dir.SymLinkError!void {
+        const self: *ScriptedSymLink = @ptrCast(@alignCast(userdata.?));
+        self.seen = flags;
+        return self.result;
+    }
+
+    fn io(self: *ScriptedSymLink) std.Io {
+        return .{ .userdata = self, .vtable = &vtable };
+    }
+};
+
+test "SimIo planted bug: a Windows symbolic link that fails after creating its entry marks the crash log incomplete" {
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [4]crash_oracle.CrashOp = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &.{});
+    const Case = struct { err: std.Io.Dir.SymLinkError, os_tag: std.Target.Os.Tag, complete: bool };
+    for ([_]Case{
+        .{ .err = error.PermissionDenied, .os_tag = .windows, .complete = false },
+        .{ .err = error.FileSystem, .os_tag = .windows, .complete = false },
+        .{ .err = error.Canceled, .os_tag = .windows, .complete = false },
+        .{ .err = error.PathAlreadyExists, .os_tag = .windows, .complete = true },
+        .{ .err = error.PermissionDenied, .os_tag = .linux, .complete = true },
+    }) |case| {
+        log.reset();
+        var inner: ScriptedSymLink = .{ .result = case.err };
+        var sim = SimIo.initWrapping(&clock, inner.io(), .{});
+        sim.attachCrashLog(&log);
+        try std.testing.expectError(case.err, sim.symLinkRecorded(inner.io(), case.os_tag, .cwd(), "data", "link", .{}));
+        try std.testing.expectEqual(@as(usize, 0), log.len());
+        try std.testing.expectEqual(case.complete, log.isComplete());
+
+        log.reset();
+        try std.testing.expectError(case.err, std.Io.Dir.cwd().symLink(sim.io(), "data", "link", .{}));
+        const native_complete = builtin.os.tag != .windows or case.err == error.PathAlreadyExists;
+        try std.testing.expectEqual(native_complete, log.isComplete());
+    }
+}
+
+test "SimIo planted bug: directory and file symbolic links leave different crash records" {
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [4]crash_oracle.CrashOp = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &.{});
+    var inner: ScriptedSymLink = .{};
+    var sim = SimIo.initWrapping(&clock, inner.io(), .{});
+    sim.attachCrashLog(&log);
+    for ([_]bool{ false, true }) |is_directory| {
+        log.reset();
+        try std.Io.Dir.cwd().symLink(sim.io(), "target", "link", .{ .is_directory = is_directory });
+        try std.testing.expectEqual(is_directory, inner.seen.is_directory);
+        try std.testing.expect(log.isComplete());
+        try std.testing.expectEqual(@as(usize, 1), log.len());
+        try std.testing.expectEqual(is_directory, log.items()[0].is_directory);
+    }
 }
