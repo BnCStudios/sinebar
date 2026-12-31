@@ -70,6 +70,7 @@ pub const SimIo = struct {
     total_slept_ns: u64 = 0,
     canceled: bool = false,
     max_sleep_calls: ?u64 = null,
+    syncs_until_eio: ?u32 = null,
     next_handle_id: u64 = 1,
     tracked_handles: [max_tracked_handles]TrackedHandle = @splat(.{}),
 
@@ -924,16 +925,30 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.fileWriteFilePositional(std.Io.failing.userdata, file, header, reader, limit, offset);
     }
 
+    fn injectSyncError(self: *SimIo) std.Io.File.SyncError!void {
+        const remaining = self.syncs_until_eio orelse return;
+        self.syncs_until_eio = if (remaining == 0) null else remaining - 1;
+        if (remaining == 0) return error.InputOutput;
+    }
+
+    fn recordSync(self: *SimIo, file: std.Io.File, succeeded: bool) void {
+        if (self.crash_log == null) return;
+        const raw = rawHandleKey(file.handle);
+        const is_dir = self.findHandleEntry(raw, false) == null and self.findHandleEntry(raw, true) != null;
+        const kind: crash_oracle.CrashOpKind = if (is_dir)
+            (if (succeeded) .dir_fsync else .dir_fsync_failed)
+        else
+            (if (succeeded) .fsync else .fsync_failed);
+        self.recordCrashOp(.{ .kind = kind, .target_id = self.resolveHandleId(file.handle, is_dir) }, &.{});
+    }
+
     fn fileSync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         if (self.inner) |inner| {
+            errdefer self.recordSync(file, false);
+            try self.injectSyncError();
             try inner.vtable.fileSync(inner.userdata, file);
-            if (self.crash_log != null) {
-                self.recordCrashOp(.{
-                    .kind = .fsync,
-                    .target_id = self.resolveHandleId(file.handle, false),
-                }, &.{});
-            }
+            self.recordSync(file, true);
             return;
         }
         return std.Io.failing.vtable.fileSync(std.Io.failing.userdata, file);
@@ -1604,4 +1619,71 @@ test "SimIo marks batched file writes unsupported so CrashOracle fails closed" {
     const res = crash_oracle.CrashOracle.run(&log, .{}, {}, alwaysOk);
     try std.testing.expectEqual(crash_oracle.CrashOracleStatus.failed, res.status);
     try std.testing.expectEqualStrings("crash_log_unsupported_op", res.failure.?.error_code.?);
+}
+
+const ReplaceFault = enum { none, skip_file_sync, skip_dir_sync, retry_after_eio };
+
+fn replaceFile(io: std.Io, sim: *SimIo, dir: std.Io.Dir, fault: ReplaceFault) !void {
+    var file = try dir.createFile(io, "state.tmp", .{});
+    try file.writeStreamingAll(io, "STATE");
+    if (fault == .retry_after_eio) {
+        sim.syncs_until_eio = 0;
+        try std.testing.expectError(error.InputOutput, file.sync(io));
+    }
+    if (fault != .skip_file_sync) try file.sync(io);
+    file.close(io);
+    try dir.rename("state.tmp", dir, "state.bin", io);
+    if (fault != .skip_dir_sync) try (std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
+    var ack = try dir.createFile(io, "ack", .{});
+    try ack.writeStreamingAll(io, "ACKED");
+    try ack.sync(io);
+    ack.close(io);
+}
+
+fn checkReplaced(_: void, state: *const crash_oracle.CrashState) crash_oracle.RecoveryOutcome {
+    var has_data = false;
+    var renamed = false;
+    var acked = false;
+    var it = state.visibleOpIterator();
+    while (it.next()) |op| switch (op.kind) {
+        .write => if (std.mem.eql(u8, state.log.payloadOf(op), "ACKED")) {
+            acked = true;
+        } else {
+            has_data = std.mem.eql(u8, state.log.payloadOf(op), "STATE");
+        },
+        .rename => renamed = true,
+        else => {},
+    };
+    if (renamed and !has_data) return .{ .invariant_failed = "renamed_without_data" };
+    if (acked and !renamed) return .{ .invariant_failed = "acknowledged_but_not_renamed" };
+    return .ok;
+}
+
+test "SimIo planted bugs: deleting either sync, or retrying after EIO, leaves a failing crash cut" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Case = struct { fault: ReplaceFault, invariant: ?[]const u8 };
+    for ([_]Case{
+        .{ .fault = .none, .invariant = null },
+        .{ .fault = .skip_file_sync, .invariant = "renamed_without_data" },
+        .{ .fault = .skip_dir_sync, .invariant = "acknowledged_but_not_renamed" },
+        .{ .fault = .retry_after_eio, .invariant = "renamed_without_data" },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var clock = VirtualClock.init(0, 0);
+        var ops_buf: [16]crash_oracle.CrashOp = undefined;
+        var payload_buf: [64]u8 = undefined;
+        var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+        var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+        sim.attachCrashLog(&log);
+        try replaceFile(sim.io(), &sim, tmp.dir, case.fault);
+
+        const result = crash_oracle.CrashOracle.run(&log, .{}, {}, checkReplaced);
+        if (case.invariant) |invariant| {
+            try std.testing.expectEqual(crash_oracle.CrashOracleStatus.failed, result.status);
+            try std.testing.expectEqualStrings(invariant, result.failure.?.failed_invariant_id.?);
+        } else {
+            try std.testing.expectEqual(crash_oracle.CrashOracleStatus.passed, result.status);
+        }
+    }
 }
