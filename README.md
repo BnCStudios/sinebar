@@ -17,7 +17,7 @@ A Zig testing library for deterministic simulation, state exploration, and failu
 
 **Explore states**
 
-* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. It is exhaustive only if it stays within its limits.
+* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. It is exhaustive only within its limits.
 * Check each step against the one before it with `checkTransition`.
 * Find deadlocks and livelocks.
 * Require milestones with `sometimes_*`, `reachable_*`, and `required_sites`.
@@ -53,13 +53,13 @@ In a shadow test, `Sut.init` and `Sut.step` must only read `env.clock`. Move tim
 * Test in `Debug`, `ReleaseSafe`, and `ReleaseFast` from one build step.
 * Check module contracts, C ABI exports, and comment rules from your own build.
 * Assert wire and memory layouts at comptime with `assertWireLayout`.
-* Keep Sinebar out of release builds by adding it as a lazy, test-only dependency.
+* Keep Sinebar out of release builds with a lazy, test-only dependency.
 
 ## Quick Start
 
-Status: `v0.2.0`. Minimum toolchain: **Zig 0.17.1+**. Zero external dependencies.
+Status: `v0.2.0`, for **Zig 0.17.1+**. No dependencies.
 
-In a clone of this repository:
+In a clone:
 
 ```bash
 git config core.hooksPath .githooks
@@ -69,7 +69,7 @@ zig build test
 zig build audit
 ```
 
-`test-fast` compiles Debug only. Add `-Dtest-filter=<text>` to it, or to a `test-<module>` step, to run matching tests. A filter that matches nothing fails. `audit` compiles ReleaseSafe and ReleaseFast only after the cheap checks and Debug pass.
+`test-fast` compiles Debug only. Add `-Dtest-filter=<text>` to it, or to a `test-<module>` step, to run matching tests. A filter that matches nothing fails. `audit` compiles optimized builds only after the cheap checks and Debug pass.
 
 ## Lazy Dependency Integration (Zig 0.17.1+)
 
@@ -114,7 +114,7 @@ pub fn build(b: *std.Build) !void {
 }
 ```
 
-Run it with `zig build audit -Denable-audit=true`. `b.lazyDependency` also works and returns null until Zig fetches the package.
+Run `zig build audit -Denable-audit=true`. `b.lazyDependency` also works and returns null until Zig fetches the package.
 
 ### `addAuditMatrix`, `addContractAudit`, `addCAbiAudit` & `addNoCommentsAudit`
 
@@ -130,7 +130,7 @@ Run it with `zig build audit -Denable-audit=true`. `b.lazyDependency` also works
 
 ## Running one scenario and replaying its file
 
-Name a model check with `sinebar.scenario.shadowScenario` or `bfsScenario`, collect them in `pub const scenarios`, and build a runner with `addScenarioRunner`. This repository's scenarios are in [protocol_framing.zig](examples/protocol_framing.zig):
+Name a model check with `sinebar.scenario.shadowScenario` or `bfsScenario`, collect them in `pub const scenarios`, and build a runner with `addScenarioRunner` ([example](examples/protocol_framing.zig)):
 
 ```bash
 zig build scenario -- --list
@@ -140,7 +140,7 @@ zig build scenario -- --replay /tmp/wraps.json
 
 `--test` takes an exact name, and accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes are `0` for no failure or a matching replay, `2` for bad arguments or an unreadable file, `3` for a counterexample, `4` for a replay that did not match, and `5` for a required site that was never reached. To get the code directly, run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario`.
 
-A replay must reproduce its JSON file byte for byte. In that file, `minimal` means the shrinker finished, not that no shorter trace exists. `not_minimal` means it hit a limit first.
+A replay must reproduce its JSON file byte for byte. There, `minimal` means the shrinker finished, not that no shorter trace exists. `not_minimal`: it hit a limit.
 
 ## Reading and replaying a failure
 
@@ -155,7 +155,7 @@ const replay = sinebar.replayVerdictJsonWithDiag(Model, Sut, Action, allocator, 
 try std.testing.expect(replay.reproduced);
 ```
 
-`diag` is set only when decoding the trace itself fails.
+`diag` is set only when trace decoding fails.
 
 * **Planted bugs must fail in a step.** Failing in `init` is `inconclusive` unless you set `planted_expect_startup_failure`.
 * **Name the cause.** Two bugs can share a signature. Define `pub fn failureTriggerId(self: *const Sut) []const u8` to tell them apart, and set `ShrinkConfig.require_same_trigger` to stop shrinking from switching bugs.
@@ -164,7 +164,7 @@ try std.testing.expect(replay.reproduced);
 
 ## Injecting transport faults
 
-`sinebar.layers` stacks faults over a packet transport for sans-I/O protocols such as QUIC. List the layers from the sender inward and give each one a config:
+`sinebar.layers` stacks faults over a packet transport for sans-I/O protocols such as QUIC. List the layers from the sender inward, with a config each:
 
 ```zig
 const layers = sinebar.layers;
@@ -195,7 +195,7 @@ const wake_ns = net.nextDeadlineNs();
 
 ## Shrinking a failing fault schedule
 
-When a simulation fails for a seed and a list of fault events, `minimizeSchedule` finds a short list that still fails the same way:
+`minimizeSchedule` cuts a failing seed's fault events to a short list that still fails the same way:
 
 ```zig
 fn run(sim: *Sim, seed: u64, events: []const sinebar.FaultEvent) !?sinebar.FailureSignature {
@@ -215,17 +215,17 @@ defer replayed.deinit(allocator);
 try std.testing.expectEqual(.no_failure, replayed.verdict);
 ```
 
-* `run` must start fresh and depend only on the seed and events. Otherwise you may get `error.NondeterministicRun`.
+* `run` must start fresh and depend only on the seed and events. If not, you may get `error.NondeterministicRun`.
 * `is_minimal` means that removing any single event makes the failure go away. It is false when `max_evaluations` ran out.
 * Any serializable event type works. Declare `pub fn identity(self: Event) Key` to keep IDs fixed while amounts shrink.
 * `reproduced` means every field of the failure signature matches.
-* A damaged descriptor, or one for an event type with different fields, is rejected.
+* Damaged descriptors, and ones for different event fields, are rejected.
 
 ## Checking cumulative cost
 
 Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the total cost of any path. Each transition costs one unless you define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Other signatures are ignored. Costs must be deterministic and equal for symmetric states.
 
-A path over the limit returns `.cost_exceeded`, and a reachable cycle with positive cost returns `.positive_cost_cycle`. Safety and livelock failures come first. It takes O(V + E) storage and O(VE) time.
+A path over the limit returns `.cost_exceeded`, and a reachable cycle with positive cost returns `.positive_cost_cycle`. Safety and livelock failures come first. It takes O(V + E) space and O(VE) time.
 
 ## Checking concurrent histories
 
@@ -248,6 +248,7 @@ Supply operations in call order, with one scratch frame each. An overlap group m
 * **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. `assertProved` rejects searches where it or a `canonicalView` merged states.
 * **Liveness:** `.violated` has a `prefix` and a repeating `cycle`, empty in a terminal state. `canonicalize` and `canonicalView` are not allowed.
 * **Power loss:** `atomic_write_bytes` tears one unsynced write per crash state. A failed `fsync` loses its dirty pages even if a retry succeeds; `SimIo.syncs_until_eio` injects one. Rename and sync through one handle, not a nested path.
+* **ext4 logs:** `tools/dm-log-writes-replay.sh LOG` lists a `dm-log-writes` log's FLUSH and FUA points without root. `--execute --target IMAGE --check PROGRAM` overwrites `IMAGE` and runs `PROGRAM` at each point.
 
 ## License
 

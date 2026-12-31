@@ -38,6 +38,7 @@ Before you push, run `zig fmt --check .`, `test`, and `audit`. The `.githooks/pr
 | Build helpers for consumers | `build.zig`, used in `examples/consumer_smoke/build.zig` |
 | Faults, clocks, allocators | `src/env.zig`, `src/fault_stream.zig`, `src/poisons.zig` |
 | Simulated I/O, crashes, network | `src/sim_io.zig`, `src/crash_oracle.zig`, `src/sim_net.zig` |
+| ext4 crash replay from `dm-log-writes` | `tools/dm-log-writes-replay.sh`, `tools/dm_log_writes_tests.zig` |
 | Transport fault layers | `src/layers.zig` |
 | State exploration and hashing | `src/bfs.zig`, `src/hash.zig` |
 | Liveness and fairness | `src/liveness.zig` |

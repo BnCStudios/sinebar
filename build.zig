@@ -1575,6 +1575,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_filter_tool_tests = b.addRunArtifact(test_filter_tool_tests);
 
+    const dm_log_writes_tests = b.addTest(.{
+        .name = "sinebar-dm-log-writes-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/dm_log_writes_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_dm_log_writes_tests = b.addRunArtifact(dm_log_writes_tests);
+
     const example_effects_mod = b.createModule(.{
         .root_source_file = b.path("examples/effects_service.zig"),
         .target = target,
@@ -1736,6 +1746,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_c_abi_signature_tests.step);
     test_step.dependOn(&run_audit_tool_tests.step);
     test_step.dependOn(&run_test_filter_tool_tests.step);
+    test_step.dependOn(&run_dm_log_writes_tests.step);
     test_step.dependOn(&run_audit_effects_tests.step);
     test_step.dependOn(&run_example_effects_tests.step);
     if (isHostRunnableTarget(target)) {
