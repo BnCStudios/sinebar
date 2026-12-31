@@ -581,6 +581,7 @@ fn concreteEqlImpl(comptime T: type, a_ptr: *const T, b_ptr: *const T) bool {
             return true;
         },
         .@"struct" => |st| {
+            if (@hasDecl(T, "concreteEql")) return T.concreteEql(a_ptr, b_ptr);
             inline for (st.field_names, st.field_types) |field_name, FieldT| {
                 const a: FieldT = @field(a_ptr.*, field_name);
                 const b: FieldT = @field(b_ptr.*, field_name);

@@ -156,6 +156,7 @@ pub const SimIo = struct {
         vt.dirDeleteDir = dirDeleteDir;
         vt.dirRename = dirRename;
         vt.dirRenamePreserve = dirRenamePreserve;
+        vt.dirSymLink = dirSymLink;
         vt.dirHardLink = dirHardLink;
         vt.dirSetPermissions = dirSetPermissions;
         vt.dirSetFilePermissions = dirSetFilePermissions;
@@ -341,15 +342,6 @@ pub const SimIo = struct {
             }
             idx = sub.node.next;
         }
-    }
-
-    fn isPosixModeDisallowed(perms: std.Io.File.Permissions, max_mode_opt: ?u16) bool {
-        const max_mode = max_mode_opt orelse return false;
-        if (comptime @hasDecl(std.Io.File.Permissions, "toMode")) {
-            const raw_mode: u16 = @intCast(perms.toMode() & 0o7777);
-            return (raw_mode & ~max_mode) != 0;
-        }
-        return false;
     }
 
     fn checkPosixMode(self: *SimIo, perms: std.Io.File.Permissions, max_mode_opt: ?u16) error{AccessDenied}!void {
@@ -654,22 +646,19 @@ pub const SimIo = struct {
     ) std.Io.Dir.CreateFileAtomicError!std.Io.File.Atomic {
         const self: *SimIo = @ptrCast(@alignCast(userdata.?));
         try self.checkPosixMode(options.permissions, self.policy.max_file_mode);
-        const implicit_dir_disallowed =
-            options.make_path and
-            std.Io.Dir.path.dirname(sub_path) != null and
-            isPosixModeDisallowed(.default_dir, self.policy.max_dir_mode);
+        const implicit_parent = if (options.make_path) std.Io.Dir.path.dirname(sub_path) else null;
         if (self.inner) |inner| {
-            const atomic = if (implicit_dir_disallowed) blk: {
-                var no_mkpath = options;
-                no_mkpath.make_path = false;
-                break :blk inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, no_mkpath) catch |err| switch (err) {
-                    error.FileNotFound => {
-                        try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
-                        return error.FileNotFound;
-                    },
-                    else => return err,
-                };
-            } else try inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
+            var no_mkpath = options;
+            no_mkpath.make_path = false;
+            const atomic = inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, no_mkpath) catch |err| blk: {
+                const parent = implicit_parent orelse return err;
+                if (err != error.FileNotFound) return err;
+                try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
+                errdefer if (self.crash_log) |log| log.recordUnsupportedOp();
+                const created = try inner.vtable.dirCreateFileAtomic(inner.userdata, dir, sub_path, options);
+                self.recordDirCreated(dir, parent);
+                break :blk created;
+            };
             const file_id = self.registerHandle(atomic.file.handle, false, 0, true);
             const atomic_dir_id = self.resolveHandleId(atomic.dir.handle, true);
             if (self.crash_log != null and atomic.file_exists) {
@@ -684,7 +673,7 @@ pub const SimIo = struct {
             }
             return atomic;
         }
-        if (implicit_dir_disallowed) {
+        if (implicit_parent != null) {
             try self.checkPosixMode(.default_dir, self.policy.max_dir_mode);
         }
         return std.Io.failing.vtable.dirCreateFileAtomic(std.Io.failing.userdata, dir, sub_path, options);
@@ -782,6 +771,30 @@ pub const SimIo = struct {
         return std.Io.failing.vtable.dirRenamePreserve(std.Io.failing.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
     }
 
+    fn dirSymLink(
+        userdata: ?*anyopaque,
+        dir: std.Io.Dir,
+        target_path: []const u8,
+        sym_link_path: []const u8,
+        flags: std.Io.Dir.SymLinkFlags,
+    ) std.Io.Dir.SymLinkError!void {
+        const self: *SimIo = @ptrCast(@alignCast(userdata.?));
+        if (self.inner) |inner| {
+            try inner.vtable.dirSymLink(inner.userdata, dir, target_path, sym_link_path, flags);
+            if (self.crash_log != null) {
+                var op: crash_oracle.CrashOp = .{
+                    .kind = .create,
+                    .secondary_target_id = self.parentDirId(dir, sym_link_path),
+                };
+                op.setPath(sym_link_path);
+                op.setSecondaryPath(target_path);
+                self.recordCrashOp(op, &.{});
+            }
+            return;
+        }
+        return std.Io.failing.vtable.dirSymLink(std.Io.failing.userdata, dir, target_path, sym_link_path, flags);
+    }
+
     fn dirHardLink(
         userdata: ?*anyopaque,
         old_dir: std.Io.Dir,
@@ -794,9 +807,9 @@ pub const SimIo = struct {
         if (self.inner) |inner| {
             try inner.vtable.dirHardLink(inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path, options);
             if (self.crash_log != null) {
-                _ = self.parentDirId(old_dir, old_sub_path);
                 var op: crash_oracle.CrashOp = .{
                     .kind = .create,
+                    .target_id = self.parentDirId(old_dir, old_sub_path),
                     .secondary_target_id = self.parentDirId(new_dir, new_sub_path),
                 };
                 op.setPath(new_sub_path);
@@ -1854,4 +1867,115 @@ test "SimIo planted bug: path hard links and new directories are recorded, and n
         try std.testing.expectEqual(crash_oracle.CrashOracleStatus.failed, result.status);
         try std.testing.expectEqualStrings("crash_log_unsupported_op", result.failure.?.error_code.?);
     }
+}
+
+test "SimIo planted bug: hard links from different source directories leave different crash records" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [64]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+
+    var sources: [2]std.Io.Dir = undefined;
+    for (&sources, [_][]const u8{ "a", "b" }) |*source, name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        source.* = try tmp.dir.openDir(io, name, .{});
+        (try source.createFile(io, "data", .{})).close(io);
+    }
+    defer for (sources) |source| source.close(io);
+
+    const dir_id = sim.resolveHandleId(tmp.dir.handle, true);
+    var links: [2]crash_oracle.CrashOp = undefined;
+    for (sources, &links) |source, *link| {
+        log.reset();
+        try source.hardLink("data", tmp.dir, "live", io, .{});
+        try std.testing.expect(log.isComplete());
+        try std.testing.expectEqual(@as(usize, 1), log.len());
+        link.* = log.items()[0];
+        try std.testing.expectEqual(sim.resolveHandleId(source.handle, true), link.target_id);
+        try std.testing.expectEqual(dir_id, link.secondary_target_id);
+        try std.testing.expectEqualStrings("live", link.path());
+        try std.testing.expectEqualStrings("data", link.secondaryPath());
+        try tmp.dir.deleteFile(io, "live");
+    }
+    try std.testing.expect(links[0].target_id != links[1].target_id);
+}
+
+test "SimIo planted bug: createFileAtomic with make_path records the directory it creates, or fails closed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [64]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+    const sep = std.Io.Dir.path.sep_str;
+
+    for ([_]usize{ 2, 1 }) |expected_ops| {
+        log.reset();
+        var atomic = try tmp.dir.createFileAtomic(io, "sub" ++ sep ++ "live", .{ .replace = true, .make_path = true });
+        defer atomic.deinit(io);
+        try std.testing.expect(log.isComplete());
+        try std.testing.expectEqual(expected_ops, log.len());
+        const made = log.items()[0];
+        try std.testing.expectEqual(crash_oracle.CrashOpKind.create, made.kind);
+        const dir_id = sim.resolveHandleId(tmp.dir.handle, true);
+        try std.testing.expectEqual(expected_ops == 2, std.mem.eql(u8, "sub", made.path()));
+        try std.testing.expectEqual(expected_ops == 2, made.secondary_target_id == dir_id);
+    }
+
+    log.reset();
+    var deep = try tmp.dir.createFileAtomic(io, "x" ++ sep ++ "y" ++ sep ++ "live", .{ .replace = true, .make_path = true });
+    defer deep.deinit(io);
+    try std.testing.expect(!log.isComplete());
+
+    log.reset();
+    const too_long: [300]u8 = @splat('n');
+    const partial = "made" ++ sep ++ &too_long ++ sep ++ "live";
+    if (tmp.dir.createFileAtomic(io, partial, .{ .replace = true, .make_path = true })) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try tmp.dir.access(io, "made", .{});
+    try std.testing.expect(!log.isComplete());
+}
+
+test "SimIo planted bug: symbolic links are recorded, and nested ones fail closed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [64]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+    try tmp.dir.createDir(io, "sub", .default_dir);
+
+    log.reset();
+    try tmp.dir.symLink(io, "sub/data", "link", .{});
+    try std.testing.expect(log.isComplete());
+    try std.testing.expectEqual(@as(usize, 1), log.len());
+    const link = log.items()[0];
+    try std.testing.expectEqual(crash_oracle.CrashOpKind.create, link.kind);
+    try std.testing.expectEqual(@as(u64, 0), link.target_id);
+    try std.testing.expectEqual(sim.resolveHandleId(tmp.dir.handle, true), link.secondary_target_id);
+    try std.testing.expectEqualStrings("link", link.path());
+    try std.testing.expectEqualStrings("sub/data", link.secondaryPath());
+
+    log.reset();
+    try tmp.dir.symLink(io, "data", "sub/link", .{});
+    try std.testing.expect(!log.isComplete());
+    try std.testing.expectEqual(@as(usize, 1), log.len());
+
+    log.reset();
+    try std.testing.expectError(error.PathAlreadyExists, tmp.dir.symLink(io, "data", "link", .{}));
+    try std.testing.expectEqual(@as(usize, 0), log.len());
 }
