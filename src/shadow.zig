@@ -1794,6 +1794,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
             for (steps, 0..) |step, idx| {
                 if (observerStops(tracker)) break;
                 const oom_before = faults.oom_reached;
+                const rejections_before = expected_rejections;
+                const observes_steps = comptime observerDeclares(@TypeOf(tracker), "observeStep");
+                const before = if (observes_steps) model else {};
                 var model_oom = false;
                 if (executeStep(
                     &env_inst,
@@ -1815,6 +1818,9 @@ pub fn ShadowRunner(comptime Model: type, comptime Sut: type, comptime Action: t
                     if (idx == probe.step_index and faults.oom_reached > oom_before) {
                         probe.oom_reached = true;
                     }
+                }
+                if (observes_steps) {
+                    if (!model_oom) tracker.observeStep(&before, step.action, if (expected_rejections > rejections_before) null else &model);
                 }
                 if (comptime observerDeclares(@TypeOf(tracker), "recordStep")) tracker.recordStep(step, model_oom);
                 if (comptime @TypeOf(tracker) != @TypeOf(null)) tracker.observe(&model);

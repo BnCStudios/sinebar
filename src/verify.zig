@@ -160,15 +160,26 @@ pub fn model(comptime spec: anytype) type {
             }
         }
 
-        pub fn actions(state: *const State, out: []Action) []const Action {
+        fn selectActions(state: *const State, out: []Action, enabled: bool) []const Action {
             std.debug.assert(out.len >= max_actions);
             var len: usize = 0;
             for (action_domain) |action| {
-                if (!isEnabled(state, action)) continue;
+                if (isEnabled(state, action) != enabled) continue;
                 out[len] = action;
                 len += 1;
             }
             return out[0..len];
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            return selectActions(state, out, true);
+        }
+
+        pub fn disabledActions(state: *const State, out: []Action) []const Action {
+            if (comptime @hasField(SpecT, "terminal")) {
+                if (spec.terminal(state)) return out[0..0];
+            }
+            return selectActions(state, out, false);
         }
 
         pub fn step(state: *State, action: Action) PreconditionError!void {
@@ -373,6 +384,7 @@ pub fn verifyShadow(
     const steps = try allocator.alloc(trace.TraceStep(Model.Action), options.steps_per_run);
     defer allocator.free(steps);
 
+    var sites: Shrinker.Sites = .{};
     for (0..options.runs) |run| {
         const seed = options.seed +% run;
         var prng = std.Random.SplitMix64.init(seed);
@@ -381,7 +393,7 @@ pub fn verifyShadow(
             const action = Model.action_domain[index];
             step.* = .{ .action = action, .fault_plan = bfs.faultPlanForAction(Model, action) };
         }
-        const walk = try Shrinker.runWalk(steps, shadow_config);
+        const walk = try Shrinker.runWalkObservingSites(steps, shadow_config, &sites);
         const signature: shrink.FailureSignature = walk.signature orelse continue;
         return .{
             .outcome = .failed,
@@ -397,7 +409,13 @@ pub fn verifyShadow(
             ),
         };
     }
-    return .{ .outcome = .bound_reached, .engine = .shadow, .runs = options.runs };
+    const unreached = sites.unreachedSite();
+    return .{
+        .outcome = if (unreached == null) .bound_reached else .vacuous,
+        .engine = .shadow,
+        .runs = options.runs,
+        .unreached_site = unreached,
+    };
 }
 
 pub fn verifyWalks(comptime Model: type, allocator: std.mem.Allocator, options: ShadowOptions) Error!Report(Model) {

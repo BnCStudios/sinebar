@@ -68,6 +68,31 @@ fn isCanonicalTypeImpl(
     };
 }
 
+pub fn isLosslessType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "canonicalView")) break :blk false;
+            inline for (st.field_types) |FieldT| {
+                if (!isLosslessType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |un| blk: {
+            if (@hasDecl(T, "canonicalView")) break :blk false;
+            inline for (un.field_types) |FieldT| {
+                if (!isLosslessType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"enum" => !@hasDecl(T, "canonicalView"),
+        .optional => |opt| isLosslessType(opt.child),
+        .error_union => |eu| isLosslessType(eu.payload),
+        .array => |arr| isLosslessType(arr.child),
+        .vector => |vec| isLosslessType(vec.child),
+        else => true,
+    };
+}
+
 fn typeContainsSlice(comptime V: type, comptime active_stack: []const type) bool {
     if (comptime typeInSlice(active_stack, V)) return false;
     const next_stack = active_stack ++ &[_]type{V};

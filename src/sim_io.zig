@@ -271,6 +271,15 @@ pub const SimIo = struct {
         return self.registerHandle(handle, is_dir, 0, is_dir);
     }
 
+    fn parentDirId(self: *SimIo, dir: std.Io.Dir, sub_path: []const u8) u64 {
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| {
+            if (!std.mem.eql(u8, parent, ".")) {
+                if (self.crash_log) |log| log.recordUnsupportedOp();
+            }
+        }
+        return self.resolveHandleId(dir.handle, true);
+    }
+
     fn retireHandle(self: *SimIo, handle: anytype, is_dir: bool) void {
         const raw = rawHandleKey(handle);
         if (self.findHandleEntry(raw, is_dir)) |entry| {
@@ -585,7 +594,7 @@ pub const SimIo = struct {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .create,
                     .target_id = file_id,
-                    .secondary_target_id = self.resolveHandleId(dir.handle, true),
+                    .secondary_target_id = self.parentDirId(dir, sub_path),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -665,7 +674,7 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .unlink,
-                    .target_id = self.resolveHandleId(dir.handle, true),
+                    .target_id = self.parentDirId(dir, sub_path),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -686,7 +695,7 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .unlink,
-                    .target_id = self.resolveHandleId(dir.handle, true),
+                    .target_id = self.parentDirId(dir, sub_path),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -709,8 +718,8 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .rename,
-                    .target_id = self.resolveHandleId(old_dir.handle, true),
-                    .secondary_target_id = self.resolveHandleId(new_dir.handle, true),
+                    .target_id = self.parentDirId(old_dir, old_sub_path),
+                    .secondary_target_id = self.parentDirId(new_dir, new_sub_path),
                 };
                 op.setPath(old_sub_path);
                 op.setSecondaryPath(new_sub_path);
@@ -734,8 +743,8 @@ pub const SimIo = struct {
             if (self.crash_log != null) {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .rename,
-                    .target_id = self.resolveHandleId(old_dir.handle, true),
-                    .secondary_target_id = self.resolveHandleId(new_dir.handle, true),
+                    .target_id = self.parentDirId(old_dir, old_sub_path),
+                    .secondary_target_id = self.parentDirId(new_dir, new_sub_path),
                 };
                 op.setPath(old_sub_path);
                 op.setSecondaryPath(new_sub_path);
@@ -984,7 +993,7 @@ pub const SimIo = struct {
                 var op: crash_oracle.CrashOp = .{
                     .kind = .create,
                     .target_id = self.resolveHandleId(file.handle, false),
-                    .secondary_target_id = self.resolveHandleId(dir.handle, true),
+                    .secondary_target_id = self.parentDirId(dir, sub_path),
                 };
                 op.setPath(sub_path);
                 self.recordCrashOp(op, &.{});
@@ -1686,4 +1695,53 @@ test "SimIo planted bugs: deleting either sync, or retrying after EIO, leaves a 
             try std.testing.expectEqual(crash_oracle.CrashOracleStatus.passed, result.status);
         }
     }
+}
+
+test "SimIo planted bug: a rename below the directory handle fails closed instead of naming the wrong directory" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var clock = VirtualClock.init(0, 0);
+    var ops_buf: [16]crash_oracle.CrashOp = undefined;
+    var payload_buf: [64]u8 = undefined;
+    var log = crash_oracle.CrashLog.initBuffer(&ops_buf, &payload_buf);
+    var sim = SimIo.initWrapping(&clock, std.testing.io, .{});
+    sim.attachCrashLog(&log);
+    const io = sim.io();
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    var sub = try tmp.dir.openDir(io, "sub", .{});
+    defer sub.close(io);
+
+    const alwaysOk = struct {
+        fn check(_: void, _: *const crash_oracle.CrashState) crash_oracle.RecoveryOutcome {
+            return .ok;
+        }
+    }.check;
+
+    const nested = "sub" ++ std.Io.Dir.path.sep_str;
+    (try sub.createFile(io, "tmp", .{})).close(io);
+    try sub.rename("tmp", sub, "live", io);
+    try sub.rename("live", tmp.dir, "." ++ std.Io.Dir.path.sep_str ++ "moved", io);
+    try std.testing.expect(log.isComplete());
+    const moved = log.items()[2];
+    try std.testing.expect(moved.target_id != moved.secondary_target_id);
+    try tmp.dir.rename("moved", sub, "tmp", io);
+    try std.testing.expect(log.isComplete());
+
+    log.reset();
+    try tmp.dir.rename(nested ++ "tmp", tmp.dir, nested ++ "live", io);
+    const result = crash_oracle.CrashOracle.run(&log, .{}, {}, alwaysOk);
+    try std.testing.expectEqual(crash_oracle.CrashOracleStatus.failed, result.status);
+    try std.testing.expectEqualStrings("crash_log_unsupported_op", result.failure.?.error_code.?);
+
+    log.reset();
+    try sub.rename("live", tmp.dir, nested ++ "tmp", io);
+    try std.testing.expect(!log.isComplete());
+
+    log.reset();
+    (try tmp.dir.createFile(io, nested ++ "made", .{})).close(io);
+    try std.testing.expect(!log.isComplete());
+
+    log.reset();
+    try tmp.dir.deleteFile(io, nested ++ "made");
+    try std.testing.expect(!log.isComplete());
 }

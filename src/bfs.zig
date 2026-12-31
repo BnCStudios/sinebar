@@ -197,6 +197,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         max_depth_reached: u32,
         invariants_checked: usize = 0,
         transitions_rejected: usize = 0,
+        symmetry_merges: usize = 0,
         action_coverage: ActionCoverage(Action) = .{},
         failed_invariant: ?[]const u8 = null,
         failing_state: ?State = null,
@@ -244,7 +245,12 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
 
         pub fn proof(self: @This()) Proof {
             return switch (self.status) {
-                .completed => if (self.properties_reached < self.properties_total) .vacuous else .proved,
+                .completed => if (self.properties_reached < self.properties_total)
+                    .vacuous
+                else if (self.symmetry_merges > 0)
+                    .bounded
+                else
+                    .proved,
                 .budget_exhausted, .insufficient_coverage => .bounded,
                 .unsatisfied_property => .vacuous,
                 .safety_violation, .deadlock, .livelock, .rejected_step, .cost_exceeded, .positive_cost_cycle => .refuted,
@@ -292,6 +298,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 },
             );
             if (self.max_cost_reached) |cost| try writer.print(" max_cost_reached={d}", .{cost});
+            if (self.symmetry_merges > 0) try writer.print(" symmetry_merges={d}", .{self.symmetry_merges});
             if (self.properties_total > 0) {
                 try writer.print(" properties={d}/{d}", .{ self.properties_reached, self.properties_total });
             }
@@ -323,6 +330,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             try writer.writeAll("{\"status\":");
             try trace.writeJsonString(writer, @tagName(self.status));
             if (self.max_cost_reached) |cost| try writer.print(",\"max_cost_reached\":{d}", .{cost});
+            if (self.symmetry_merges > 0) try writer.print(",\"symmetry_merges\":{d}", .{self.symmetry_merges});
             try writer.print(
                 ",\"explored_states\":{d},\"explored_transitions\":{d},\"transitions_rejected\":{d},\"invariants_checked\":{d},\"max_depth_reached\":{d},\"failed_invariant\":",
                 .{
@@ -568,6 +576,44 @@ fn validateRequiredSites(comptime Model: type, comptime Action: type) void {
             @compileError("bfs: " ++ @typeName(Model) ++ ".required_sites." ++ name ++ " must be fn (*const State, Action, ?*const State) bool");
         }
     }
+}
+
+fn refusedActions(comptime Model: type, comptime Action: type, state: *const Model.State, buf: []Action) []const Action {
+    if (comptime !@hasDecl(Model, "disabledActions")) return &.{};
+    const refused = Model.disabledActions(state, buf);
+    validateActionsSlice(Action, refused, buf);
+    return refused;
+}
+
+pub fn SiteCoverage(comptime Model: type, comptime Action: type) type {
+    comptime validateRequiredSites(Model, Action);
+    const names = requiredSiteNames(Model);
+    const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
+    return struct {
+        const Self = @This();
+
+        pub const total: usize = names.len;
+
+        reached: [names.len]bool = @splat(false),
+
+        pub fn observeStep(self: *Self, before: *const Model.State, action: Action, after: ?*const Model.State) void {
+            inline for (names, 0..) |name, idx| {
+                if (@field(Model.required_sites, name)(before, action, after)) self.reached[idx] = true;
+            }
+        }
+
+        pub fn observeRefusals(self: *Self, state: *const Model.State) void {
+            var actions_buf: [max_actions_per_state]Action = undefined;
+            for (refusedActions(Model, Action, state, &actions_buf)) |action| self.observeStep(state, action, null);
+        }
+
+        pub fn unreachedSite(self: *const Self) ?[]const u8 {
+            inline for (names, 0..) |name, idx| {
+                if (!self.reached[idx]) return name;
+            }
+            return null;
+        }
+    };
 }
 
 pub fn evalModelProperty(
@@ -1044,10 +1090,11 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         digest: u32,
         terminal: bool,
         violates: bool,
+        progress: u64,
 
         fn eql(a: @This(), b: @This()) bool {
             return a.digest == b.digest and a.terminal == b.terminal and a.violates == b.violates and
-                hash_mod.canonicalEql(a.canon, b.canon);
+                a.progress == b.progress and hash_mod.canonicalEql(a.canon, b.canon);
         }
     };
 
@@ -1060,6 +1107,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         pub const Graph = StateGraph(State, Action);
 
         const SymmetryCertifier = struct {
+            compare_progress: bool,
+            merges: usize = 0,
             pruned: std.ArrayList(Successor) = .empty,
             kept: std.ArrayList(Successor) = .empty,
 
@@ -1068,7 +1117,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 self.kept.deinit(allocator);
             }
 
-            fn collect(allocator: std.mem.Allocator, state: *const State, out: *std.ArrayList(Successor)) error{OutOfMemory}!void {
+            fn collect(self: *const SymmetryCertifier, allocator: std.mem.Allocator, state: *const State, out: *std.ArrayList(Successor)) error{OutOfMemory}!void {
                 out.clearRetainingCapacity();
                 var actions_buf: [max_actions_per_state]Action = undefined;
                 const candidates = Model.actions(state, &actions_buf);
@@ -1083,6 +1132,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         .terminal = isStateTerminal(Model, &next),
                         .violates = checkStateInvariants(Model, &next) != null or
                             checkStateTransition(Model, state, &next, action) != null,
+                        .progress = if (self.compare_progress) evalProgressMetric(Model, &next) else 0,
                     });
                 }
             }
@@ -1094,8 +1144,8 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 kept: *const State,
             ) error{OutOfMemory}!bool {
                 if (hash_mod.canonicalEql(pruned.*, kept.*)) return true;
-                try collect(allocator, pruned, &self.pruned);
-                try collect(allocator, kept, &self.kept);
+                try self.collect(allocator, pruned, &self.pruned);
+                try self.collect(allocator, kept, &self.kept);
                 const rest = self.kept.items;
                 if (self.pruned.items.len != rest.len) return false;
                 for (self.pruned.items, 0..) |wanted, matched| {
@@ -1104,6 +1154,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     } else return false;
                     std.mem.swap(Successor, &rest[matched], &rest[found]);
                 }
+                self.merges += 1;
                 return true;
             }
         };
@@ -1609,7 +1660,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var edges: std.ArrayList(GraphEdge(Action)) = .empty;
             defer edges.deinit(allocator);
 
-            var certifier: SymmetryCertifier = .{};
+            var certifier: SymmetryCertifier = .{ .compare_progress = stutter_enabled };
             defer certifier.deinit(allocator);
 
             var visited: VisitedMap = .empty;
@@ -1689,12 +1740,18 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     max_depth_reached = curr_meta.depth;
                 }
 
+                var actions_buf: [max_actions_per_state]Action = undefined;
+                if (comptime site_names.len > 0) {
+                    for (refusedActions(Model, Action, &curr_state, &actions_buf)) |action| {
+                        try milestones.observeStep(visited.values(), &curr_state, curr_idx, action, null);
+                    }
+                }
+
                 if (isStateTerminal(Model, &curr_state)) {
                     if (graph != null) try edges.append(allocator, .{ .from = curr_idx, .to = curr_idx, .action = null });
                     continue;
                 }
 
-                var actions_buf: [max_actions_per_state]Action = undefined;
                 const candidate_actions = Model.actions(&curr_state, &actions_buf);
                 validateActionsSlice(Action, candidate_actions, &actions_buf);
 
@@ -2108,6 +2165,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             return .{
                 .status = final_status,
                 .max_cost_reached = peak,
+                .symmetry_merges = certifier.merges,
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,

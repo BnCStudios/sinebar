@@ -17,7 +17,7 @@ A Zig testing library for deterministic simulation, state exploration, and failu
 
 **Explore states**
 
-* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. The search is exhaustive only when it completes within its depth and state limits.
+* Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. It is exhaustive only if it stays within its limits.
 * Check each step against the one before it with `checkTransition`.
 * Find deadlocks and livelocks.
 * Require milestones with `sometimes_*`, `reachable_*`, and `required_sites`.
@@ -244,10 +244,10 @@ Supply operations in call order, with one scratch frame each. An overlap group m
 
 ## Proofs, symmetry, liveness, and power loss
 
-* **Proofs:** `assertProved` needs a complete search that hit every `required_sites` entry, a `fn (*const State, Action, ?*const State) bool` whose last argument is null for a rejected step.
-* **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. It checks one step ahead only, so also run a small model unreduced.
-* **Liveness:** `.violated` has a `prefix` and a repeating `cycle`, empty in a terminal state. `canonicalize` is not allowed.
-* **Power loss:** `atomic_write_bytes` tears one unsynced write per crash state. A failed `fsync` loses its dirty pages even if a retry succeeds; `SimIo.syncs_until_eio` injects one. Sync directories through the handle used to rename.
+* **Proofs:** `assertProved` needs a complete search that hit every `required_sites` entry, a `fn (*const State, Action, ?*const State) bool` whose last argument is null for a refused action.
+* **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. It checks one step ahead only, so `assertProved` rejects merged searches.
+* **Liveness:** `.violated` has a `prefix` and a repeating `cycle`, empty in a terminal state. `canonicalize` and `canonicalView` are not allowed.
+* **Power loss:** `atomic_write_bytes` tears one unsynced write per crash state. A failed `fsync` loses its dirty pages even if a retry succeeds; `SimIo.syncs_until_eio` injects one. Rename and sync through one handle, not a nested path.
 
 ## License
 

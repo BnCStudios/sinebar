@@ -1365,3 +1365,112 @@ test "verify: assertProved rejects bounded searches, random walks, and unsound s
     };
     try testing.expectError(error.UnsoundSymmetry, verify.verify(Unsound, testing.allocator, .{}));
 }
+
+fn SiteValve(comptime sites: anytype, comptime terminal: fn (*const Valve) bool) type {
+    return verify.model(.{
+        .name = "site valve",
+        .State = Valve,
+        .Action = ValveAction,
+        .init = Valve{},
+        .transitions = .{
+            .fill = .{ .requires = Valve.hasRoom, .apply = Valve.fill },
+            .drain = Valve.drain,
+        },
+        .invariants = .{ .in_bounds = Valve.inBounds },
+        .terminal = terminal,
+        .sites = sites,
+    });
+}
+
+const ValveSites = struct {
+    fn refusedWhenFull(before: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+        return action == .fill and before.level == 3 and after == null;
+    }
+
+    fn acceptedWhenFull(before: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+        return action == .fill and before.level == 3 and after != null;
+    }
+
+    fn firstFill(before: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+        return action == .fill and before.level == 0 and after != null and after.?.level == 1;
+    }
+
+    fn firstDrain(before: *const Valve, action: ValveAction, after: ?*const Valve) bool {
+        return action == .drain and before.level == 0 and after != null;
+    }
+
+    fn isFull(state: *const Valve) bool {
+        return state.level == 3;
+    }
+};
+
+test "verify: a refusal site is reached when a precondition disables the action" {
+    const Refuses = SiteValve(.{ .refused_when_full = ValveSites.refusedWhenFull }, Valve.neverFills);
+    var proved = try verify.verify(Refuses, testing.allocator, .{});
+    defer proved.deinit(testing.allocator);
+    try proved.assertProved();
+
+    var result = try bfs.BfsModelChecker(Refuses, ValveAction).check(testing.allocator, .{});
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), result.transitions_rejected);
+    const witness = result.propertyWitness("refused_when_full").?;
+    try testing.expectEqual(@as(usize, 4), witness.steps.len);
+    const replayed = bfs.replayTrace(Refuses, ValveAction, witness.steps, .{});
+    try testing.expectEqual(bfs.BfsStatus.rejected_step, replayed.status);
+    try testing.expectEqual(@as(?usize, 3), replayed.failed_step_index);
+
+    const Ends = SiteValve(.{ .refused_when_full = ValveSites.refusedWhenFull }, ValveSites.isFull);
+    var ended = try verify.verify(Ends, testing.allocator, .{});
+    defer ended.deinit(testing.allocator);
+    try testing.expectError(error.RequiredSiteUnreached, ended.assertProved());
+
+    const FillOnly = enum { fill };
+    const StuckSite = struct {
+        fn refused(before: *const Valve, _: FillOnly, after: ?*const Valve) bool {
+            return before.level == 3 and after == null;
+        }
+    };
+    var stuck = try verify.verify(verify.model(.{
+        .State = Valve,
+        .Action = FillOnly,
+        .init = Valve{},
+        .transitions = .{ .fill = .{ .requires = Valve.hasRoom, .apply = Valve.fill } },
+        .invariants = .{ .in_bounds = Valve.inBounds },
+        .allow_deadlock = true,
+        .sites = .{ .refused_when_full = StuckSite.refused },
+    }), testing.allocator, .{});
+    defer stuck.deinit(testing.allocator);
+    try stuck.assertProved();
+}
+
+test "verifyWalks planted bug: a required site that no walk reaches is vacuous, not a clean pass" {
+    var clean = try verify.verifyWalks(SiteValve(.{
+        .refused_when_full = ValveSites.refusedWhenFull,
+        .drained_when_full = Valve.drainedWhenFull,
+    }, Valve.neverFills), testing.allocator, .{});
+    defer clean.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, clean.outcome);
+    try clean.expectNoFailure();
+
+    var vacuous = try verify.verifyWalks(ValveModel(Valve.neverFills), testing.allocator, .{});
+    defer vacuous.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.vacuous, vacuous.outcome);
+    try testing.expectEqualStrings("drained_when_full", vacuous.unreached_site.?);
+    try testing.expectError(error.RequiredSiteUnreached, vacuous.expectNoFailure());
+
+    const Accepts = SiteValve(.{ .accepted_when_full = ValveSites.acceptedWhenFull }, Valve.neverFills);
+    var refused = try verify.verifyShadow(Accepts, verify.ModelSut(Accepts), testing.allocator, .{});
+    defer refused.deinit(testing.allocator);
+    try testing.expectEqualStrings("accepted_when_full", refused.unreached_site.?);
+}
+
+test "verifyWalks collects required sites across walks" {
+    const Split = SiteValve(.{ .first_fill = ValveSites.firstFill, .first_drain = ValveSites.firstDrain }, Valve.neverFills);
+    var one = try verify.verifyWalks(Split, testing.allocator, .{ .runs = 1, .steps_per_run = 1 });
+    defer one.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.vacuous, one.outcome);
+
+    var many = try verify.verifyWalks(Split, testing.allocator, .{ .runs = 64, .steps_per_run = 1 });
+    defer many.deinit(testing.allocator);
+    try testing.expectEqual(verify.Outcome.bound_reached, many.outcome);
+}

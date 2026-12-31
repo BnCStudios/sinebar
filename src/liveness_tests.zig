@@ -379,3 +379,45 @@ test "liveness agrees with brute force over random graphs and fairness" {
     }
     try testing.expect(verdicts[0] > 500 and verdicts[1] > 500);
 }
+
+test "liveness: a State with a canonicalView at any depth is rejected, because merged states can hide a cycle" {
+    const Viewed = struct {
+        shown: u8 = 0,
+        hidden: u8 = 0,
+
+        pub fn canonicalView(self: *const @This()) u8 {
+            return self.shown;
+        }
+    };
+    const ViewedTag = enum {
+        a,
+        b,
+
+        pub fn canonicalView(_: *const @This()) u8 {
+            return 0;
+        }
+    };
+    const Plain = struct { level: ?[2]u8 = null, mode: union(enum) { idle, busy: LinkState } = .idle };
+    inline for (.{
+        Viewed,
+        ViewedTag,
+        struct { inner: Viewed },
+        ?Viewed,
+        [2]Viewed,
+        anyerror!Viewed,
+        union(enum) { idle, busy: struct { cells: [1]?Viewed } },
+    }) |StateT| {
+        const reason = liveness.unsupportedModelReason(struct {
+            pub const State = StateT;
+        });
+        try testing.expect(std.mem.find(u8, reason.?, "canonicalView") != null);
+    }
+    try testing.expectEqual(null, liveness.unsupportedModelReason(struct {
+        pub const State = Plain;
+    }));
+    const reduced = liveness.unsupportedModelReason(struct {
+        pub const State = Plain;
+        pub fn canonicalize(_: *State) void {}
+    });
+    try testing.expect(std.mem.find(u8, reduced.?, "canonicalize") != null);
+}

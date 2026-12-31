@@ -1,5 +1,6 @@
 const std = @import("std");
 const bfs = @import("bfs.zig");
+const hash = @import("hash.zig");
 const trace = @import("trace.zig");
 
 pub const MAX_STATES: usize = 1 << 20;
@@ -290,10 +291,20 @@ fn GraphAnalysis(comptime State: type, comptime Action: type) type {
     };
 }
 
+pub fn unsupportedModelReason(comptime Model: type) ?[]const u8 {
+    if (@hasDecl(Model, "canonicalize")) {
+        return "declares canonicalize, but symmetry reduction does not preserve per-action fairness; check a model without it";
+    }
+    if (!hash.isLosslessType(Model.State)) {
+        return "has a State with a canonicalView, which can merge distinct states and hide a cycle; check a State without one";
+    }
+    return null;
+}
+
 pub fn LivenessChecker(comptime Model: type, comptime Action: type) type {
     comptime {
-        if (@hasDecl(Model, "canonicalize")) {
-            @compileError("liveness: " ++ @typeName(Model) ++ " declares canonicalize, but symmetry reduction does not preserve per-action fairness; check a model without it");
+        if (unsupportedModelReason(Model)) |reason| {
+            @compileError("liveness: " ++ @typeName(Model) ++ " " ++ reason);
         }
     }
     const State = Model.State;

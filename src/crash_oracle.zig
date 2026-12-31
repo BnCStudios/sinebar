@@ -477,30 +477,37 @@ pub const RecoveryOutcome = union(enum) {
 
 const SyncScope = enum { file, dir };
 
-fn syncedAfter(later_ops: []const CrashOp, scope: SyncScope, target_id: u64) bool {
-    const synced: CrashOpKind, const lost: CrashOpKind = switch (scope) {
+pub const Disposition = enum { durable, pending, lost };
+
+fn syncOutcome(later_ops: []const CrashOp, scope: SyncScope, target_id: u64) Disposition {
+    const synced: CrashOpKind, const failed: CrashOpKind = switch (scope) {
         .file => .{ .fsync, .fsync_failed },
         .dir => .{ .dir_fsync, .dir_fsync_failed },
     };
     for (later_ops) |later| {
         if (later.target_id != target_id) continue;
-        if (later.kind == synced) return true;
-        if (later.kind == lost) return false;
+        if (later.kind == synced) return .durable;
+        if (later.kind == failed) return .lost;
     }
-    return false;
+    return .pending;
 }
 
-fn isOpDurableAt(ops: []const CrashOp, idx: usize, up_to: usize) bool {
-    if (idx >= up_to) return false;
+fn dispositionAt(ops: []const CrashOp, idx: usize, up_to: usize) Disposition {
+    if (idx >= up_to) return .pending;
     const op = ops[idx];
     const later = ops[idx + 1 .. up_to];
     return switch (op.kind) {
-        .fsync, .dir_fsync, .fsync_failed, .dir_fsync_failed => true,
-        .write, .truncate, .metadata => syncedAfter(later, .file, op.target_id),
-        .create => syncedAfter(later, .dir, if (op.secondary_target_id != 0) op.secondary_target_id else op.target_id),
-        .unlink => syncedAfter(later, .dir, op.target_id),
-        .rename => syncedAfter(later, .dir, op.target_id) and
-            (op.secondary_target_id == 0 or syncedAfter(later, .dir, op.secondary_target_id)),
+        .fsync, .dir_fsync, .fsync_failed, .dir_fsync_failed => .durable,
+        .write, .truncate, .metadata => syncOutcome(later, .file, op.target_id),
+        .create => syncOutcome(later, .dir, if (op.secondary_target_id != 0) op.secondary_target_id else op.target_id),
+        .unlink => syncOutcome(later, .dir, op.target_id),
+        .rename => blk: {
+            const source = syncOutcome(later, .dir, op.target_id);
+            if (op.secondary_target_id == 0) break :blk source;
+            const destination = syncOutcome(later, .dir, op.secondary_target_id);
+            if (source == .lost or destination == .lost) break :blk .lost;
+            break :blk if (source == .durable) destination else .pending;
+        },
     };
 }
 
@@ -561,7 +568,11 @@ pub const CrashState = struct {
     torn_write: ?TornWrite = null,
 
     pub fn isOpDurable(self: *const CrashState, op_idx: usize) bool {
-        return isOpDurableAt(self.log.items(), op_idx, self.durable_prefix_len);
+        return self.disposition(op_idx) == .durable;
+    }
+
+    pub fn disposition(self: *const CrashState, op_idx: usize) Disposition {
+        return dispositionAt(self.log.items(), op_idx, self.durable_prefix_len);
     }
 
     pub fn durableOps(self: *const CrashState) []const CrashOp {
@@ -596,8 +607,10 @@ pub const CrashState = struct {
                 const idx = self.cursor;
                 self.cursor += 1;
                 const op = all_ops[idx];
-                if (idx < self.state.durable_prefix_len and isOpDurableAt(all_ops, idx, self.state.durable_prefix_len)) {
-                    return op;
+                switch (self.state.disposition(idx)) {
+                    .durable => return op,
+                    .lost => continue,
+                    .pending => {},
                 }
                 if (!op.kind.isBarrier()) {
                     const rank = self.pending_seen;
@@ -744,7 +757,10 @@ pub const SbppCrashAction = struct {
     is_reorder: bool,
 };
 
-pub fn makeSbppRecoveryStep(state: *const CrashState) trace.TraceStep(SbppCrashAction) {
+pub const SbppStepError = error{TornWriteUnsupported};
+
+pub fn makeSbppRecoveryStep(state: *const CrashState) SbppStepError!trace.TraceStep(SbppCrashAction) {
+    if (state.torn_write != null) return error.TornWriteUnsupported;
     return .{
         .action = .{
             .epoch_index = state.epoch_index,
@@ -761,8 +777,8 @@ pub fn encodeSbppRecoveryStepInto(
     step_idx: u32,
     state: *const CrashState,
     out: []u8,
-) trace.TraceError![]const u8 {
-    return sbpp_wire.encodeStepPayloadInto(SbppCrashAction, step_idx, makeSbppRecoveryStep(state), out);
+) (trace.TraceError || SbppStepError)![]const u8 {
+    return sbpp_wire.encodeStepPayloadInto(SbppCrashAction, step_idx, try makeSbppRecoveryStep(state), out);
 }
 
 pub fn outcomeFromSbppResult(res: sbpp_wire.StepResultPayload) RecoveryOutcome {
@@ -805,7 +821,87 @@ fn buildFailure(state: *const CrashState, outcome: RecoveryOutcome) CrashFailure
     return failure;
 }
 
+const max_reordered_ops: usize = 63;
+
+const Epoch = struct {
+    index: u32,
+    frontier: usize,
+    end: usize,
+    durable_count: usize = 0,
+    pending_len: usize = 0,
+};
+
+const Cut = struct {
+    mask: u64,
+    count: usize,
+    prefix_count: ?usize,
+    applied: []const usize,
+    torn: ?TornWrite,
+
+    fn prefix(pending: []const usize, k: usize, torn: ?TornWrite) Cut {
+        return .{
+            .mask = prefixMask(k),
+            .count = k,
+            .prefix_count = k,
+            .applied = pending[0..@min(k, pending.len)],
+            .torn = torn,
+        };
+    }
+
+    fn reorder(pending: []const usize, mask: u64, torn: ?TornWrite, buf: []usize) Cut {
+        var count: usize = 0;
+        for (pending, 0..) |op_index, rank| {
+            if ((mask >> @intCast(rank)) & 1 == 0) continue;
+            buf[count] = op_index;
+            count += 1;
+        }
+        return .{ .mask = mask, .count = count, .prefix_count = null, .applied = buf[0..count], .torn = torn };
+    }
+};
+
 pub const CrashOracle = struct {
+    fn visit(
+        log: *const CrashLog,
+        config: CrashOracleConfig,
+        context: anytype,
+        comptime checkFn: fn (@TypeOf(context), *const CrashState) RecoveryOutcome,
+        result: *CrashOracleResult,
+        epoch: Epoch,
+        cut: Cut,
+    ) bool {
+        const is_reorder = cut.prefix_count == null;
+        if (result.states_checked >= config.max_states or
+            (is_reorder and result.reorder_states_checked >= config.max_reorder_states) or
+            (cut.torn != null and result.tear_states_checked >= config.max_tear_states))
+        {
+            result.status = .budget_exhausted;
+            return false;
+        }
+        const state: CrashState = .{
+            .log = log,
+            .epoch_index = epoch.index,
+            .durable_prefix_len = epoch.frontier,
+            .durable_count = epoch.durable_count,
+            .epoch_end = epoch.end,
+            .pending_start = epoch.frontier,
+            .pending_len = epoch.pending_len,
+            .applied_op_mask = cut.mask,
+            .applied_count = cut.count,
+            .prefix_count = cut.prefix_count,
+            .applied_ops_slice = cut.applied,
+            .is_reorder = is_reorder,
+            .torn_write = cut.torn,
+        };
+        result.states_checked += 1;
+        result.reorder_states_checked += @intFromBool(is_reorder);
+        result.tear_states_checked += @intFromBool(cut.torn != null);
+        const outcome = checkFn(context, &state);
+        if (outcome == .ok) return true;
+        result.status = .failed;
+        result.failure = buildFailure(&state, outcome);
+        return false;
+    }
+
     fn checkLogCompleteness(log: *const CrashLog) ?[]const u8 {
         if (log.dropped_ops > 0) return "crash_log_overflow";
         if (log.unsupported_ops > 0) return "crash_log_unsupported_op";
@@ -814,6 +910,15 @@ pub const CrashOracle = struct {
         for (log.items()) |op| {
             if (op.payload_truncated) return "crash_log_payload_truncated";
             if (op.path_truncated) return "crash_log_path_truncated";
+        }
+        return null;
+    }
+
+    fn checkWriteRanges(log: *const CrashLog) ?[]const u8 {
+        for (log.items()) |op| {
+            if (op.kind != .write) continue;
+            _ = std.math.add(u64, op.offset, @max(op.length, op.payload_len)) catch return "crash_log_write_range_overflow";
+            _ = std.math.add(u32, op.payload_offset, op.payload_len) catch return "crash_log_payload_range_overflow";
         }
         return null;
     }
@@ -838,50 +943,22 @@ pub const CrashOracle = struct {
         if (config.fail_on_dropped_ops) {
             if (checkLogCompleteness(log)) |err_code| return rejected(log, err_code);
         }
+        if (checkWriteRanges(log)) |err_code| return rejected(log, err_code);
         if (config.atomic_write_bytes) |unit| {
             if (unit == 0 or unit > MAX_ATOMIC_WRITE_BYTES or !std.math.isPowerOfTwo(unit)) return rejected(log, "invalid_atomic_write_bytes");
         }
 
         const ops = log.items();
-        var result: CrashOracleResult = .{
-            .status = .passed,
-        };
+        var result: CrashOracleResult = .{ .status = .passed };
         var applied_buf: [max_tracked_applied_ops]usize = undefined;
-        var pending_indices_buf: [max_tracked_applied_ops]usize = undefined;
+        var pending_buf: [max_tracked_applied_ops]usize = undefined;
 
-        if (ops.len == 0) {
-            if (result.states_checked >= config.max_states) {
-                result.status = .budget_exhausted;
-                return result;
-            }
-            const empty_state: CrashState = .{
-                .log = log,
-                .epoch_index = 0,
-                .durable_prefix_len = 0,
-                .durable_count = 0,
-                .epoch_end = 0,
-                .pending_start = 0,
-                .pending_len = 0,
-                .applied_op_mask = 0,
-                .applied_count = 0,
-                .prefix_count = 0,
-                .applied_ops_slice = applied_buf[0..0],
-                .is_reorder = false,
-            };
-            result.states_checked += 1;
-            result.epochs_checked = 1;
-            const outcome = checkFn(context, &empty_state);
-            if (outcome != .ok) {
-                result.status = .failed;
-                result.failure = buildFailure(&empty_state, outcome);
-            }
-            return result;
-        }
-
-        const Pass = enum { prefixes, tears, reorders };
-        for ([_]Pass{ .prefixes, .tears, .reorders }) |pass| {
-            if (pass == .tears and config.atomic_write_bytes == null) continue;
-            if (pass == .reorders and !config.enable_reorders) continue;
+        const Pass = enum { prefixes, tears, reorders, torn_reorders };
+        for (std.enums.values(Pass)) |pass| {
+            const tears_writes = pass == .tears or pass == .torn_reorders;
+            const reorders = pass == .reorders or pass == .torn_reorders;
+            if (tears_writes and config.atomic_write_bytes == null) continue;
+            if (reorders and !config.enable_reorders) continue;
             var cursor: usize = 0;
             var epoch_index: u32 = 0;
 
@@ -890,153 +967,74 @@ pub const CrashOracle = struct {
                 while (cursor < ops.len and !ops[cursor].kind.isBarrier()) {
                     cursor += 1;
                 }
-                const epoch_end = cursor;
                 const hit_barrier = cursor < ops.len;
                 if (pass == .prefixes) result.epochs_checked = epoch_index + 1;
 
-                var durable_count: usize = 0;
-                var pending_len: usize = 0;
-                for (0..epoch_end) |idx| {
-                    if (idx < durable_frontier and isOpDurableAt(ops, idx, durable_frontier)) {
-                        durable_count += 1;
-                    } else if (!ops[idx].kind.isBarrier()) {
-                        if (pending_len < max_tracked_applied_ops) {
-                            pending_indices_buf[pending_len] = idx;
-                        }
-                        pending_len += 1;
+                var epoch: Epoch = .{ .index = epoch_index, .frontier = durable_frontier, .end = cursor };
+                for (0..epoch.end) |idx| {
+                    switch (dispositionAt(ops, idx, durable_frontier)) {
+                        .durable => epoch.durable_count += 1,
+                        .lost => {},
+                        .pending => {
+                            if (epoch.pending_len < pending_buf.len) pending_buf[epoch.pending_len] = idx;
+                            epoch.pending_len += 1;
+                        },
                     }
                 }
+                const pending = pending_buf[0..@min(epoch.pending_len, pending_buf.len)];
+                const mask_bits = @min(epoch.pending_len, max_reordered_ops);
 
                 switch (pass) {
-                    .prefixes => for (0..pending_len + 1) |k| {
-                        if (result.states_checked >= config.max_states) {
-                            result.status = .budget_exhausted;
-                            return result;
-                        }
-                        const tracked = @min(k, max_tracked_applied_ops);
-                        if (tracked > 0) {
-                            @memcpy(applied_buf[0..tracked], pending_indices_buf[0..tracked]);
-                        }
-                        const state: CrashState = .{
-                            .log = log,
-                            .epoch_index = epoch_index,
-                            .durable_prefix_len = durable_frontier,
-                            .durable_count = durable_count,
-                            .epoch_end = epoch_end,
-                            .pending_start = durable_frontier,
-                            .pending_len = pending_len,
-                            .applied_op_mask = prefixMask(k),
-                            .applied_count = k,
-                            .prefix_count = k,
-                            .applied_ops_slice = applied_buf[0..tracked],
-                            .is_reorder = false,
-                        };
-                        result.states_checked += 1;
-                        const outcome = checkFn(context, &state);
-                        if (outcome != .ok) {
-                            result.status = .failed;
-                            result.failure = buildFailure(&state, outcome);
-                            return result;
+                    .prefixes => for (0..epoch.pending_len + 1) |k| {
+                        const cut: Cut = .prefix(pending, k, null);
+                        if (!visit(log, config, context, checkFn, &result, epoch, cut)) return result;
+                    },
+                    .tears => for (pending, 0..) |op_index, rank| {
+                        var tears: TearIterator = .init(ops[op_index], op_index, config.atomic_write_bytes.?);
+                        while (tears.next()) |torn| {
+                            for (rank + 1..pending.len + 1) |k| {
+                                const cut: Cut = .prefix(pending, k, torn);
+                                if (!visit(log, config, context, checkFn, &result, epoch, cut)) return result;
+                            }
                         }
                     },
-                    .tears => {
-                        const tracked = @min(pending_len, max_tracked_applied_ops);
-                        for (pending_indices_buf[0..tracked], 0..) |op_index, rank| {
+                    .reorders => {
+                        var mask: u64 = 1;
+                        while (mask <= prefixMask(mask_bits)) : (mask += 1) {
+                            if (isContiguousPrefixMask(mask)) continue;
+                            const cut: Cut = .reorder(pending, mask, null, &applied_buf);
+                            if (!visit(log, config, context, checkFn, &result, epoch, cut)) return result;
+                        }
+                    },
+                    .torn_reorders => for (pending[0..mask_bits], 0..) |op_index, rank| {
+                        var first_tear: TearIterator = .init(ops[op_index], op_index, config.atomic_write_bytes.?);
+                        if (first_tear.next() == null) continue;
+                        const below = prefixMask(rank);
+                        var others: u64 = 0;
+                        while (others <= prefixMask(mask_bits - 1)) : (others += 1) {
+                            const mask = ((others & ~below) << 1) | (below + 1) | (others & below);
+                            if (isContiguousPrefixMask(mask)) continue;
                             var tears: TearIterator = .init(ops[op_index], op_index, config.atomic_write_bytes.?);
                             while (tears.next()) |torn| {
-                                for (rank + 1..tracked + 1) |k| {
-                                    if (result.states_checked >= config.max_states or
-                                        result.tear_states_checked >= config.max_tear_states)
-                                    {
-                                        result.status = .budget_exhausted;
-                                        return result;
-                                    }
-                                    const state: CrashState = .{
-                                        .log = log,
-                                        .epoch_index = epoch_index,
-                                        .durable_prefix_len = durable_frontier,
-                                        .durable_count = durable_count,
-                                        .epoch_end = epoch_end,
-                                        .pending_start = durable_frontier,
-                                        .pending_len = pending_len,
-                                        .applied_op_mask = prefixMask(k),
-                                        .applied_count = k,
-                                        .prefix_count = k,
-                                        .applied_ops_slice = pending_indices_buf[0..k],
-                                        .is_reorder = false,
-                                        .torn_write = torn,
-                                    };
-                                    result.states_checked += 1;
-                                    result.tear_states_checked += 1;
-                                    const outcome = checkFn(context, &state);
-                                    if (outcome != .ok) {
-                                        result.status = .failed;
-                                        result.failure = buildFailure(&state, outcome);
-                                        return result;
-                                    }
-                                }
+                                const cut: Cut = .reorder(pending, mask, torn, &applied_buf);
+                                if (!visit(log, config, context, checkFn, &result, epoch, cut)) return result;
                             }
-                        }
-                        if (pending_len > max_tracked_applied_ops) {
-                            result.status = .budget_exhausted;
-                            return result;
                         }
                     },
-                    .reorders => if (pending_len >= 2) {
-                        const bit_limit: usize = @min(pending_len, 63);
-                        const max_mask: u64 = (@as(u64, 1) << @intCast(bit_limit)) - 1;
-                        var mask: u64 = 1;
-                        while (mask <= max_mask) : (mask += 1) {
-                            if (isContiguousPrefixMask(mask)) continue;
-                            if (result.states_checked >= config.max_states or
-                                result.reorder_states_checked >= config.max_reorder_states)
-                            {
-                                result.status = .budget_exhausted;
-                                return result;
-                            }
-                            var count: usize = 0;
-                            for (0..bit_limit) |bit| {
-                                if (((mask >> @intCast(bit)) & 1) != 0) {
-                                    applied_buf[count] = pending_indices_buf[bit];
-                                    count += 1;
-                                }
-                            }
-                            const state: CrashState = .{
-                                .log = log,
-                                .epoch_index = epoch_index,
-                                .durable_prefix_len = durable_frontier,
-                                .durable_count = durable_count,
-                                .epoch_end = epoch_end,
-                                .pending_start = durable_frontier,
-                                .pending_len = pending_len,
-                                .applied_op_mask = mask,
-                                .applied_count = count,
-                                .prefix_count = null,
-                                .applied_ops_slice = applied_buf[0..count],
-                                .is_reorder = true,
-                            };
-                            result.states_checked += 1;
-                            result.reorder_states_checked += 1;
-                            const outcome = checkFn(context, &state);
-                            if (outcome != .ok) {
-                                result.status = .failed;
-                                result.failure = buildFailure(&state, outcome);
-                                return result;
-                            }
-                        }
-                        if (pending_len > 63) {
-                            result.status = .budget_exhausted;
-                            return result;
-                        }
-                    },
+                }
+                const enumerable: usize = switch (pass) {
+                    .prefixes => epoch.pending_len,
+                    .tears => pending.len,
+                    .reorders, .torn_reorders => mask_bits,
+                };
+                if (epoch.pending_len > enumerable) {
+                    result.status = .budget_exhausted;
+                    return result;
                 }
 
-                if (hit_barrier) {
-                    cursor += 1;
-                    epoch_index +|= 1;
-                } else {
-                    break;
-                }
+                if (!hit_barrier) break;
+                cursor += 1;
+                epoch_index +|= 1;
             }
         }
 
@@ -1057,7 +1055,7 @@ pub const CrashOracle = struct {
             fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
                 const idx = self.step_idx;
                 self.step_idx +|= 1;
-                const step = makeSbppRecoveryStep(state);
+                const step = makeSbppRecoveryStep(state) catch |err| return .{ .recovery_error = @errorName(err) };
                 const res = stepFn(self.inner, idx, step) catch |err| {
                     return .{ .recovery_error = @errorName(err) };
                 };
@@ -1631,9 +1629,9 @@ test "CrashOracle: rewriting the data after a failed fsync makes the next fsync 
     try log.recordFsync(1, "wal");
 
     const ops = log.items();
-    try std.testing.expect(!isOpDurableAt(ops, 0, ops.len));
-    try std.testing.expect(isOpDurableAt(ops, 3, ops.len));
-    try std.testing.expect(!isOpDurableAt(ops, 3, ops.len - 1));
+    try std.testing.expectEqual(Disposition.lost, dispositionAt(ops, 0, ops.len));
+    try std.testing.expectEqual(Disposition.durable, dispositionAt(ops, 3, ops.len));
+    try std.testing.expectEqual(Disposition.pending, dispositionAt(ops, 3, ops.len - 1));
 }
 
 const SectorChecker = struct {
@@ -1717,4 +1715,158 @@ test "CrashOracle bounds tears and rejects configurations it cannot honour" {
     }
     const wire = CrashOracle.runSbpp(&log, .{ .atomic_write_bytes = 8 }, {}, Always.step);
     try std.testing.expectEqualStrings("sbpp_torn_writes_unsupported", wire.failure.?.error_code.?);
+}
+
+const WritePairProbe = struct {
+    seen: [2][2][2]bool = @splat(@splat(@splat(false))),
+    fails_on_torn_second_alone: bool = false,
+
+    fn check(self: *WritePairProbe, state: *const CrashState) RecoveryOutcome {
+        var first = false;
+        var second = false;
+        var it = state.visibleOpIterator();
+        while (it.next()) |op| {
+            if (op.kind != .write) continue;
+            if (op.tag == 1) first = true else second = true;
+        }
+        self.seen[@intFromBool(state.epoch_index > 0)][@intFromBool(first)][@intFromBool(second)] = true;
+        if (self.fails_on_torn_second_alone and state.torn_write != null and second and !first) {
+            return .{ .invariant_failed = "torn_second_without_first" };
+        }
+        return .ok;
+    }
+};
+
+test "CrashOracle planted bug: a write lost to a failed fsync never comes back, but the cuts before the failure stay" {
+    var ops_storage: [8]CrashOp = undefined;
+    var payload_storage: [64]u8 = undefined;
+    for ([_]bool{ true, false }) |reorders| {
+        var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+        try log.recordWriteTagged(1, "wal", 0, "A", 1);
+        try log.recordFsyncFailed(1, "wal");
+        try log.recordFsync(1, "wal");
+        try log.recordWriteTagged(1, "wal", 1, "B", 2);
+
+        var probe: WritePairProbe = .{};
+        try std.testing.expect(CrashOracle.run(&log, .{ .enable_reorders = reorders }, &probe, WritePairProbe.check).passed());
+        try std.testing.expectEqual([2][2]bool{ .{ true, false }, .{ true, false } }, probe.seen[0]);
+        try std.testing.expectEqual([2][2]bool{ .{ true, true }, .{ false, false } }, probe.seen[1]);
+    }
+}
+
+test "CrashOracle: a rename is lost when either directory sync fails, and durable only when both succeed" {
+    var ops_storage: [4]CrashOp = undefined;
+    const Case = struct { source: ?bool, destination: ?bool, expected: Disposition };
+    for ([_]Case{
+        .{ .source = true, .destination = true, .expected = .durable },
+        .{ .source = true, .destination = null, .expected = .pending },
+        .{ .source = null, .destination = true, .expected = .pending },
+        .{ .source = true, .destination = false, .expected = .lost },
+        .{ .source = false, .destination = true, .expected = .lost },
+    }) |case| {
+        var log = CrashLog.initBuffer(&ops_storage, &.{});
+        try log.recordRename(1, "a", 2, "b");
+        for ([_]?bool{ case.source, case.destination }, 1..) |synced, dir| {
+            const ok = synced orelse continue;
+            if (ok) try log.recordDirFsync(dir, ".") else try log.recordDirFsyncFailed(dir, ".");
+        }
+        try std.testing.expectEqual(case.expected, dispositionAt(log.items(), 0, log.len()));
+    }
+}
+
+test "CrashOracle planted bug: a torn write that reaches disk before an earlier write is checked" {
+    var ops_storage: [4]CrashOp = undefined;
+    var payload_storage: [64]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+    try log.recordWriteTagged(1, "a", 0, "A", 1);
+    try log.recordWriteTagged(2, "b", 0, "BBBB", 2);
+
+    var planted: WritePairProbe = .{ .fails_on_torn_second_alone = true };
+    const failed = CrashOracle.run(&log, .{ .atomic_write_bytes = 1 }, &planted, WritePairProbe.check);
+    try std.testing.expectEqual(CrashOracleStatus.failed, failed.status);
+    try std.testing.expectEqualStrings("torn_second_without_first", failed.failure.?.failed_invariant_id.?);
+    try std.testing.expect(failed.failure.?.is_reorder);
+    try std.testing.expectEqualSlices(usize, &.{1}, failed.failure.?.appliedOps());
+
+    var probe: WritePairProbe = .{};
+    const full = CrashOracle.run(&log, .{ .atomic_write_bytes = 1 }, &probe, WritePairProbe.check);
+    try std.testing.expect(full.passed());
+    try std.testing.expectEqual(@as(usize, 16), full.states_checked);
+    try std.testing.expectEqual(@as(usize, 12), full.tear_states_checked);
+    try std.testing.expectEqual(@as(usize, 7), full.reorder_states_checked);
+
+    for ([_]CrashOracleConfig{
+        .{ .atomic_write_bytes = 1, .max_states = 15 },
+        .{ .atomic_write_bytes = 1, .max_tear_states = 11 },
+        .{ .atomic_write_bytes = 1, .max_reorder_states = 6 },
+    }) |config| {
+        const cut = CrashOracle.run(&log, config, &probe, WritePairProbe.check);
+        try std.testing.expectEqual(CrashOracleStatus.budget_exhausted, cut.status);
+        try std.testing.expectEqual(@as(usize, 15), cut.states_checked);
+    }
+
+    const in_order = CrashOracle.run(&log, .{ .atomic_write_bytes = 1, .enable_reorders = false }, &probe, WritePairProbe.check);
+    try std.testing.expect(in_order.passed());
+    try std.testing.expectEqual(@as(usize, 9), in_order.states_checked);
+}
+
+test "CrashOracle rejects write and payload ranges that would overflow while tearing" {
+    var ops_storage: [2]CrashOp = undefined;
+    var payload_storage: [16]u8 = undefined;
+    const max_offset = std.math.maxInt(u64);
+    const Case = struct { offset: u64 = 0, payload_offset: ?u32 = null, error_code: ?[]const u8 };
+    for ([_]Case{
+        .{ .offset = max_offset - 4, .error_code = null },
+        .{ .offset = max_offset - 3, .error_code = "crash_log_write_range_overflow" },
+        .{ .offset = max_offset, .error_code = "crash_log_write_range_overflow" },
+        .{ .payload_offset = std.math.maxInt(u32) - 4, .error_code = null },
+        .{ .payload_offset = std.math.maxInt(u32) - 3, .error_code = "crash_log_payload_range_overflow" },
+    }) |case| {
+        var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+        try log.recordWrite(1, "wal", case.offset, "data");
+        if (case.payload_offset) |payload_offset| ops_storage[0].payload_offset = payload_offset;
+        var probe: WritePairProbe = .{};
+        const result = CrashOracle.run(&log, .{ .atomic_write_bytes = 1 }, &probe, WritePairProbe.check);
+        if (case.error_code) |error_code| {
+            try std.testing.expectEqual(CrashOracleStatus.failed, result.status);
+            try std.testing.expectEqualStrings(error_code, result.failure.?.error_code.?);
+            try std.testing.expectEqual(@as(usize, 0), result.states_checked);
+        } else {
+            try std.testing.expect(result.passed());
+        }
+    }
+}
+
+test "both SBPP recovery conversions refuse a torn state instead of dropping the tear" {
+    var ops_storage: [2]CrashOp = undefined;
+    var payload_storage: [16]u8 = undefined;
+    var log = CrashLog.initBuffer(&ops_storage, &payload_storage);
+    try log.recordWrite(1, "wal", 0, "data");
+
+    const Converter = struct {
+        whole: usize = 0,
+        torn: usize = 0,
+
+        fn check(self: *@This(), state: *const CrashState) RecoveryOutcome {
+            self.convert(state) catch return .{ .invariant_failed = "wrong_conversion" };
+            return .ok;
+        }
+
+        fn convert(self: *@This(), state: *const CrashState) !void {
+            var buf: [256]u8 = undefined;
+            if (state.torn_write == null) {
+                self.whole += 1;
+                const step = try makeSbppRecoveryStep(state);
+                const decoded = try sbpp_wire.decodeStepPayload(SbppCrashAction, try encodeSbppRecoveryStepInto(3, state, &buf));
+                return std.testing.expectEqual(step.action, decoded.step.action);
+            }
+            self.torn += 1;
+            try std.testing.expectError(error.TornWriteUnsupported, makeSbppRecoveryStep(state));
+            try std.testing.expectError(error.TornWriteUnsupported, encodeSbppRecoveryStepInto(3, state, &buf));
+        }
+    };
+    var converter: Converter = .{};
+    try std.testing.expect(CrashOracle.run(&log, .{ .atomic_write_bytes = 1 }, &converter, Converter.check).passed());
+    try std.testing.expectEqual(@as(usize, 2), converter.whole);
+    try std.testing.expectEqual(@as(usize, 6), converter.torn);
 }

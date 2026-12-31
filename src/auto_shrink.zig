@@ -263,6 +263,8 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             boundary: Boundary,
         };
 
+        pub const Sites = bfs.SiteCoverage(Model, Action);
+
         const ProbeError = shadow.ModelReplayError || error{TraceTooLong};
 
         const step_can_reject_plan = blk: {
@@ -355,13 +357,53 @@ pub fn ShadowShrinker(comptime Model: type, comptime Sut: type, comptime Action:
             }
         };
 
-        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Error!Walk {
-            var observer: BoundaryObserver = .{
+        const SiteObserver = struct {
+            boundary: BoundaryObserver,
+            sites: *Sites,
+
+            pub fn recordStep(self: *@This(), step: Runner.Step, model_oom: bool) void {
+                self.boundary.recordStep(step, model_oom);
+            }
+
+            pub fn observeStep(self: *@This(), before: *const Runner.State, action: Action, after: ?*const Runner.State) void {
+                self.sites.observeStep(before, action, after);
+            }
+
+            pub fn observe(self: *@This(), state: *const Runner.State) void {
+                self.sites.observeRefusals(state);
+                self.boundary.observe(state);
+            }
+
+            pub fn shouldStop(self: *const @This()) bool {
+                return self.boundary.shouldStop();
+            }
+        };
+
+        fn initBoundary(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) BoundaryObserver {
+            return .{
                 .steps = steps,
                 .config = shadow_config,
                 .clock = .init(shadow_config.initial_mono_ns, shadow_config.initial_wall_ns),
             };
+        }
+
+        pub fn runWalk(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig) Error!Walk {
+            var observer = initBoundary(steps, shadow_config);
             const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
+            return finishWalk(summary, &observer);
+        }
+
+        pub fn runWalkObservingSites(steps: []const Runner.Step, shadow_config: shadow.ShadowConfig, sites: *Sites) Error!Walk {
+            if (comptime Sites.total == 0) return runWalk(steps, shadow_config);
+            if (comptime bfs.typeContainsMutablePointer(Runner.State, &.{})) {
+                @compileError("auto_shrink: " ++ @typeName(Model) ++ " declares required_sites, but its State holds a mutable pointer, so a walk cannot keep the state before each step; check its sites with verify");
+            }
+            var observer: SiteObserver = .{ .boundary = initBoundary(steps, shadow_config), .sites = sites };
+            const summary = Runner.runTraceWithObserver(steps, shadow_config, &observer);
+            return finishWalk(summary, &observer.boundary);
+        }
+
+        fn finishWalk(summary: shadow.RunSummary, observer: *const BoundaryObserver) Error!Walk {
             if (observer.probe_error) |err| return err;
             const stuck: ?shrink.FailureSignature = if (observer.boundary == .deadlock) deadlock_signature else null;
             return .{

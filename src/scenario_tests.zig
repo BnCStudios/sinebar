@@ -5,6 +5,7 @@ const replay = @import("replay.zig");
 const scenario = @import("scenario.zig");
 const shrink = @import("shrink.zig");
 const trace = @import("trace.zig");
+const verify = @import("verify.zig");
 
 const testing = std.testing;
 
@@ -87,7 +88,8 @@ const VacuousCounter = struct {
     pub const required_sites = .{ .never_hit = never };
 };
 const bfs_vacuous = scenario.bfsScenario("counter/bfs-vacuous", VacuousCounter, .{ .max_depth = 3 });
-const all = [_]scenario.Scenario{ bfs_failing, bfs_passing, bfs_vacuous, shadow_failing };
+const shadow_vacuous = scenario.shadowScenario("counter/shadow-vacuous", VacuousCounter, verify.ModelSut(VacuousCounter), .{ .runs = 2 });
+const all = [_]scenario.Scenario{ bfs_failing, bfs_passing, bfs_vacuous, shadow_failing, shadow_vacuous };
 
 fn runOnce(target: scenario.Scenario, options: scenario.RunOptions) ![]u8 {
     var log: std.Io.Writer.Discarding = .init(&.{});
@@ -200,6 +202,7 @@ test "scenario: the command line runs exactly one scenario and round-trips its r
     try expectCli(host, &.{ "--replay", "f" }, .ok, "verdict=verbatim");
     try expectCli(host, &.{ "--test", "counter/bfs-bounded" }, .ok, "outcome=bound_reached");
     try expectCli(host, &.{ "--test", "counter/bfs-vacuous" }, .vacuous, "unreached required site: never_hit");
+    try expectCli(host, &.{ "--test", "counter/shadow-vacuous" }, .vacuous, "unreached required site: never_hit");
     try expectCli(host, &.{ "--test", "counter/shadow", "--seed", "9", "--out", "f" }, .counterexample, "seed=0x");
     std.mem.replaceScalar(u8, stored.items, 'j', 'k');
     try expectCli(host, &.{ "--test", "counter" }, .usage, "similar: counter/bfs\n");

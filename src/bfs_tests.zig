@@ -2530,7 +2530,7 @@ test "bfs planted bug: an unsound canonicalize that would hide a violation is ca
     try std.testing.expectEqual(BfsStatus.unsound_symmetry, unstable_replay.status);
 }
 
-test "bfs: the symmetry certificate looks one step ahead, so it misses an asymmetry two steps past a merge" {
+test "bfs planted bug: a merge that hides a deeper violation is never reported as proved" {
     const alloc = std.testing.allocator;
 
     var unreduced = try BfsModelChecker(VaultModel(2), VaultAction).check(alloc, .{});
@@ -2540,6 +2540,95 @@ test "bfs: the symmetry certificate looks one step ahead, so it misses an asymme
     var reduced = try BfsModelChecker(ReducedVault(2, sortVault), VaultAction).check(alloc, .{});
     defer reduced.deinit(alloc);
     try std.testing.expectEqual(BfsStatus.completed, reduced.status);
+    try std.testing.expect(reduced.symmetry_merges > 0);
+    try std.testing.expectEqual(bfs.Proof.bounded, reduced.proof());
+    try std.testing.expectError(error.ExplorationTruncated, reduced.assertProved());
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try reduced.writeJson(&out.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, @intCast(reduced.symmetry_merges)), parsed.value.object.get("symmetry_merges").?.integer);
+}
+
+test "bfs: a canonicalize that merges no distinct states still allows a proof" {
+    const alloc = std.testing.allocator;
+    const Base = LeaseModel(true);
+    const Unmerged = struct {
+        pub const State = Base.State;
+        pub const init = Base.init;
+        pub const actions = Base.actions;
+        pub const step = Base.step;
+        pub fn canonicalize(_: *State) void {}
+    };
+    var result = try BfsModelChecker(Unmerged, LeaseAction).check(alloc, .{});
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), result.symmetry_merges);
+    try result.assertProved();
+}
+
+const RelayAction = enum { left, right, go };
+
+fn RelayModel(comptime reduced: bool) type {
+    const Base = struct {
+        pub const State = struct { slots: [2]u8 = .{ 0, 0 }, phase: u8 = 0 };
+
+        pub fn init() State {
+            return .{};
+        }
+
+        pub fn isTerminal(state: *const State) bool {
+            return state.phase == 2;
+        }
+
+        pub fn progressMetric(state: *const State) u64 {
+            return if (state.phase == 2 and state.slots[0] == 1) 1 else state.phase;
+        }
+
+        pub fn actions(state: *const State, out: []RelayAction) []const RelayAction {
+            out[0..3].* = .{ .right, .left, .go };
+            return if (state.phase == 0) out[0..2] else out[2..3];
+        }
+
+        pub fn step(state: *State, action: RelayAction) void {
+            switch (action) {
+                .left => state.slots[0] = 1,
+                .right => state.slots[1] = 1,
+                .go => {},
+            }
+            state.phase += 1;
+        }
+    };
+    if (!reduced) return Base;
+    return struct {
+        pub const State = Base.State;
+        pub const init = Base.init;
+        pub const isTerminal = Base.isTerminal;
+        pub const progressMetric = Base.progressMetric;
+        pub const actions = Base.actions;
+        pub const step = Base.step;
+        pub fn canonicalize(state: *State) void {
+            hash_mod.sortCanonicalPool(u8, &state.slots);
+        }
+    };
+}
+
+test "bfs planted bug: a merge that hides a stuttering successor is unsound when stutters are checked" {
+    const alloc = std.testing.allocator;
+
+    var unreduced = try BfsModelChecker(RelayModel(false), RelayAction).check(alloc, .{ .max_stutter_steps = 1 });
+    defer unreduced.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.livelock, unreduced.status);
+
+    var reduced = try BfsModelChecker(RelayModel(true), RelayAction).check(alloc, .{ .max_stutter_steps = 1 });
+    defer reduced.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.unsound_symmetry, reduced.status);
+    try std.testing.expectEqualStrings(bfs.canonicalize_successor_mismatch, reduced.failed_invariant.?);
+
+    var unchecked = try BfsModelChecker(RelayModel(true), RelayAction).check(alloc, .{});
+    defer unchecked.deinit(alloc);
+    try std.testing.expectEqual(BfsStatus.completed, unchecked.status);
 }
 
 test "bfs: the symmetry certificate frees its buffers on every allocation failure" {

@@ -1169,6 +1169,10 @@ pub fn LinearizabilityChecker(comptime Spec: type) type {
                 }
                 if (comptime !@hasDecl(Spec, "stepIndeterminate")) return .indeterminate_step_missing;
                 if (open_count == MAX_INDETERMINATE_OPS) return .too_many_indeterminate;
+                for (history[0..i]) |earlier| {
+                    const response = earlier.response orelse continue;
+                    if (response > op.call and sameClient(earlier, op)) return .invalid_history;
+                }
                 for (history[i + 1 ..]) |later| {
                     if (sameClient(op, later)) return .invalid_history;
                 }
@@ -1603,4 +1607,34 @@ test "linearizability agrees with brute force over random histories with lost re
         try std.testing.expectEqual(wanted, Checker.check(0, history[0..len], &frames, 100_000));
     }
     try std.testing.expect(verdicts[0] > 500 and verdicts[1] > 500);
+}
+
+test "linearizability rejects a lost reply that starts before the same client's earlier reply" {
+    const Checker = LinearizabilityChecker(struct {
+        pub const State = u8;
+        pub const Input = void;
+        pub const Output = void;
+        pub fn step(_: *State, _: Input, _: Output) bool {
+            return true;
+        }
+        pub fn stepIndeterminate(_: *State, _: Input) bool {
+            return true;
+        }
+    });
+    const Case = struct { call: u64, client: ?u64, status: Checker.Status };
+    for ([_]Case{
+        .{ .call = 4, .client = 7, .status = .invalid_history },
+        .{ .call = 5, .client = 7, .status = .linearizable },
+        .{ .call = 6, .client = 7, .status = .linearizable },
+        .{ .call = 4, .client = 8, .status = .linearizable },
+        .{ .call = 4, .client = null, .status = .linearizable },
+    }) |case| {
+        const history = [_]Checker.Operation{
+            .{ .client = 7, .call = 0, .response = 5, .input = {}, .output = {} },
+            .{ .client = 9, .call = 1, .response = 2, .input = {}, .output = {} },
+            .{ .client = case.client, .call = case.call, .response = null, .input = {}, .output = {} },
+        };
+        var frames: [history.len]Checker.Frame = undefined;
+        try std.testing.expectEqual(case.status, Checker.check(0, &history, &frames, 100));
+    }
 }
