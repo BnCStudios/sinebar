@@ -274,6 +274,17 @@ pub fn SimNetwork(
             };
         }
 
+        pub fn concreteEql(a: *const Self, b: *const Self) bool {
+            inline for (comptime std.meta.fieldNames(Self)) |field_name| {
+                if (comptime std.mem.eql(u8, field_name, "in_flight_buf")) continue;
+                if (!hash.concreteEql(@field(a, field_name), @field(b, field_name))) return false;
+            }
+            for (a.inFlight(), b.inFlight()) |sent_a, sent_b| {
+                if (!hash.concreteEql(sent_a, sent_b)) return false;
+            }
+            return true;
+        }
+
         pub fn inFlight(self: *const Self) []const Envelope {
             return self.in_flight_buf[0..self.in_flight_len];
         }
@@ -577,6 +588,103 @@ test "SimNetwork is canonicalHash-safe and order-independent across in-flight me
 
     _ = try a.apply(.{ .drop = .{ .index = 0 } });
     try std.testing.expect(hash.canonicalEql(a, b));
+}
+
+test "SimNetwork planted bug: concreteEql never reads unused in-flight slots, and sees all live state" {
+    const Msg = struct {
+        shown: u8 = 0,
+        hidden: u8 = 0,
+
+        pub fn canonicalView(self: *const @This()) u8 {
+            return self.shown;
+        }
+    };
+    const Net = SimNetwork(Msg, 2, 4);
+    comptime {
+        const empty = Net.init(2) catch unreachable;
+        if (!hash.concreteEql(empty, empty)) @compileError("an empty SimNetwork must equal itself");
+        var sent = empty;
+        sent.send(0, 1, .{}) catch unreachable;
+        if (!hash.concreteEql(sent, sent)) @compileError("a partly filled SimNetwork must equal itself");
+        if (hash.concreteEql(empty, sent)) @compileError("a sent message must be seen");
+    }
+
+    const fresh = try Net.init(2);
+    var drained = fresh;
+    try drained.send(0, 1, .{ .shown = 7, .hidden = 7 });
+    _ = try drained.apply(.{ .drop = .{ .index = 0 } });
+    try std.testing.expect(hash.concreteEql(fresh, drained));
+
+    var plain = fresh;
+    try plain.send(0, 1, .{ .hidden = 1 });
+    var other = fresh;
+    try other.send(0, 1, .{ .hidden = 2 });
+    try std.testing.expect(hash.canonicalEql(plain, other));
+    try std.testing.expect(!hash.concreteEql(plain, other));
+
+    for ([_]NetAction{
+        .{ .partition_link = .{ .from = 0, .to = 1 } },
+        .{ .advance_node = .{ .node = 1, .mono_delta_ns = 1 } },
+        .{ .set_skew = .{ .node = 1, .skew = .{ .mono_offset_ns = 1 } } },
+    }) |action| {
+        var changed = fresh;
+        _ = try changed.apply(action);
+        try std.testing.expect(!hash.concreteEql(fresh, changed));
+    }
+}
+
+test "SimNetwork duplicate states allow a proof, but a payload canonicalView that hides a field does not" {
+    const bfs = @import("bfs.zig");
+    const Action = enum { send_first, send_second, drop };
+    const Model = struct {
+        fn build(comptime lossy: bool) type {
+            const Plain = struct { hidden: u8 };
+            const Viewed = struct {
+                hidden: u8,
+
+                pub fn canonicalView(_: *const @This()) u8 {
+                    return 0;
+                }
+            };
+            return struct {
+                pub const State = struct { net: SimNetwork(if (lossy) Viewed else Plain, 2, 2) };
+
+                pub fn init() State {
+                    return .{ .net = .{ .node_count = 2 } };
+                }
+
+                pub fn actions(state: *const State, out: []Action) []const Action {
+                    if (state.net.inFlightCount() > 0) {
+                        out[0] = .drop;
+                        return out[0..1];
+                    }
+                    out[0..2].* = .{ .send_first, .send_second };
+                    return out[0..2];
+                }
+
+                pub fn step(state: *State, action: Action) NetError!void {
+                    switch (action) {
+                        .send_first => try state.net.send(0, 1, .{ .hidden = 1 }),
+                        .send_second => try state.net.send(0, 1, .{ .hidden = 2 }),
+                        .drop => _ = try state.net.apply(.{ .drop = .{ .index = 0 } }),
+                    }
+                }
+            };
+        }
+    };
+
+    var plain = try bfs.BfsModelChecker(Model.build(false), Action).check(std.testing.allocator, .{});
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), plain.explored_states);
+    try std.testing.expectEqual(@as(usize, 0), plain.symmetry_merges);
+    try plain.assertProved();
+
+    var lossy = try bfs.BfsModelChecker(Model.build(true), Action).check(std.testing.allocator, .{});
+    defer lossy.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), lossy.explored_states);
+    try std.testing.expectEqual(@as(usize, 1), lossy.symmetry_merges);
+    try std.testing.expectEqual(bfs.Proof.bounded, lossy.proof());
+    try std.testing.expectError(error.ExplorationTruncated, lossy.assertProved());
 }
 
 test "SimNetwork handles asymmetric partitions, symmetric partitions, isolation, and 64-node boundary" {

@@ -18,6 +18,8 @@ const module_test_specs = [_]ModuleTargetSpec{
     .{ .step_name = "test-trace", .source_path = "src/trace.zig" },
     .{ .step_name = "test-bfs", .source_path = "src/bfs.zig" },
     .{ .step_name = "test-bfs", .source_path = "src/bfs_tests.zig" },
+    .{ .step_name = "test-liveness", .source_path = "src/liveness.zig" },
+    .{ .step_name = "test-liveness", .source_path = "src/liveness_tests.zig" },
     .{ .step_name = "test-shrink", .source_path = "src/shrink.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow.zig" },
     .{ .step_name = "test-shadow", .source_path = "src/shadow_detail.zig" },
@@ -50,6 +52,7 @@ const pure_freestanding_exempt_modules = [_][]const u8{
 
 const registered_test_only_modules = [_][]const u8{
     "src/bfs_tests.zig",
+    "src/liveness_tests.zig",
     "src/shadow_tests.zig",
     "src/shadow_diag_tests.zig",
     "src/shadow_harness_tests.zig",

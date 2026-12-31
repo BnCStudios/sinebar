@@ -6,8 +6,23 @@ All notable changes to Sinebar are documented in this file.
 
 ### Added
 
+* **Proved or bounded (`src/bfs.zig`, `src/verify.zig`):** `BfsResult.proof()` returns `proved`, `bounded`, `vacuous`, `refuted`, or `unsound`, and `assertProved()` accepts only `proved`. `Model.required_sites`, or `.sites` in the `verify` DSL, names transitions and refusals that a search must hit, including actions that a `requires` guard disables. `verifyShadow` and `verifyWalks` collect sites across all walks, count a refusal only when the walk calls the refused action, and return `vacuous` when one is missed. The scenario runner exits with `5` when one is missed.
+* **Certified symmetry reduction (`src/bfs.zig`):** Each `Model.canonicalize` result must be idempotent, and two states merge only if their next steps give the same multiset of canonical successors. With `max_stutter_steps` set, successor progress must match too. The check looks one step ahead, so a search that merged distinct states, including terminal states and states that differ only in fields a `canonicalView` hides, sets `symmetry_merges` and is `bounded`, not `proved`. A struct whose `canonicalView` skips unused storage, as in `SimNetwork`, can declare `concreteEql(*const T, *const T) bool` to compare all of its live state.
+* **Lost replies (`src/conformance.zig`):** `LinearizabilityChecker` accepts calls with `response = null` when the spec has `stepIndeterminate`, without merging the rest of the history into one partition. `Operation.client` keeps program order at tied timestamps, and one client's calls may not overlap.
+* **Liveness (`src/liveness.zig`):** `LivenessChecker` checks `eventually`, `always_eventually`, and `leads_to` under weak and strong fairness with iterative strongly connected components, and returns a replayable lasso. It rejects models with `canonicalize` or a `canonicalView` anywhere in `State`.
+* **Power loss (`src/crash_oracle.zig`, `src/sim_io.zig`):** `atomic_write_bytes` tears unsynced writes inside 512-byte sectors, in order and reordered. A failed `fsync` loses its dirty pages for good, even if a retry succeeds. `SimIo` records directory syncs as `dir_fsync` and injects `EIO` with `syncs_until_eio`. The oracle rejects overflowing write ranges.
 * **Transport fault layers (`src/layers.zig`):** `Stack` composes `Latency`, `DropPackets`, `Reorder`, `Duplicate`, and `RecordTrace` over `PacketQueue` or your own transport, without heap allocation. Each decision depends only on the root seed, the layer, and the packet, so the same seed and calls give the same trace digest on every platform. A recorded trace converts to a script that reproduces it, and `writeScript` returns `error.TraceIncomplete` when a fault layer sits below the recorder. Nested stacks number their layers and copies apart, reorder releases do not depend on how often you poll, and `stalledError` reports a held packet or copy that the transport refuses.
 * **Fault-schedule minimizer (`src/schedule.zig`):** `minimizeSchedule` shrinks a failing seed and event list to a 1-minimal schedule with the same failure signature, and refuses runs it catches giving a different outcome. The result is one checksummed `sinebar.schedule.v2` line, holding the full failure signature, that `replaySchedule` runs again, reporting `reproduced`, `different_failure`, or `no_failure`. `FaultEvent` covers drops, reorders, delays, and task choices.
+
+### Changed
+
+* **New enum cases:** `BfsStatus.unsound_symmetry`, `verify.Outcome.vacuous`, `scenario.ExitCode.vacuous`, `CrashOpKind.fsync_failed` and `dir_fsync_failed`, and three `LinearizabilityChecker` statuses. Exhaustive switches need them.
+* **Stricter results:** An unsound `canonicalize` now fails. `Report.expectNoFailure` returns `error.RequiredSiteUnreached` when a declared property or site was never reached.
+* **SBPP crash steps:** `makeSbppRecoveryStep` and `encodeSbppRecoveryStepInto` return `error.TornWriteUnsupported` for a torn state.
+* **Nested paths in crash logs:** `SimIo` marks a create, rename, link, or delete below the directory handle as unsupported, so `CrashOracle` fails closed. Open the parent directory instead.
+* **More operations in crash logs:** `SimIo` records `Dir.hardLink`, `Dir.symLink`, and each new directory, including a parent that `createFileAtomic` makes, as a `create`. Links keep their source path in `secondaryPath()`. A hard link sets `target_id` to the source directory; the others leave it 0.
+* **`CrashState.durableOps()`:** It returns an iterator over durable operations only. The old slice also held writes that were lost or never synced.
+* **`LinearizabilityChecker`:** `Operation.response` is `?u64`, and `Frame` has different fields.
 
 ## [0.2.0] - 2026-12-25
 

@@ -68,6 +68,34 @@ fn isCanonicalTypeImpl(
     };
 }
 
+pub fn isLosslessType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |st| blk: {
+            if (@hasDecl(T, "canonicalView")) break :blk false;
+            inline for (st.field_types) |FieldT| {
+                if (!isLosslessType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |un| blk: {
+            if (@hasDecl(T, "canonicalView")) break :blk false;
+            if (un.tag_type) |Tag| {
+                if (!isLosslessType(Tag)) break :blk false;
+            }
+            inline for (un.field_types) |FieldT| {
+                if (!isLosslessType(FieldT)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"enum" => !@hasDecl(T, "canonicalView"),
+        .optional => |opt| isLosslessType(opt.child),
+        .error_union => |eu| isLosslessType(eu.payload),
+        .array => |arr| isLosslessType(arr.child),
+        .vector => |vec| isLosslessType(vec.child),
+        else => true,
+    };
+}
+
 fn typeContainsSlice(comptime V: type, comptime active_stack: []const type) bool {
     if (comptime typeInSlice(active_stack, V)) return false;
     const next_stack = active_stack ++ &[_]type{V};
@@ -526,6 +554,53 @@ fn canonicalEqlImpl(
         },
         else => unreachable,
     };
+}
+
+pub fn concreteEql(a: anytype, b: @TypeOf(a)) bool {
+    return concreteEqlImpl(@TypeOf(a), &a, &b);
+}
+
+fn concreteEqlImpl(comptime T: type, a_ptr: *const T, b_ptr: *const T) bool {
+    if (comptime isLosslessType(T) and isCanonicalType(T)) return canonicalEqlImpl(T, a_ptr, b_ptr, false);
+    switch (@typeInfo(T)) {
+        .@"enum" => return @backingInt(a_ptr.*) == @backingInt(b_ptr.*),
+        .optional => |opt| {
+            const a = a_ptr.* orelse return b_ptr.* == null;
+            const b = b_ptr.* orelse return false;
+            return concreteEqlImpl(opt.child, &a, &b);
+        },
+        .error_union => |eu| {
+            const a = a_ptr.* catch |ea| return if (b_ptr.*) |_| false else |eb| ea == eb;
+            const b = b_ptr.* catch return false;
+            return concreteEqlImpl(eu.payload, &a, &b);
+        },
+        .array => |arr| {
+            for (a_ptr, b_ptr) |*a, *b| {
+                if (!concreteEqlImpl(arr.child, a, b)) return false;
+            }
+            return true;
+        },
+        .@"struct" => |st| {
+            if (@hasDecl(T, "concreteEql")) return T.concreteEql(a_ptr, b_ptr);
+            inline for (st.field_names, st.field_types) |field_name, FieldT| {
+                const a: FieldT = @field(a_ptr.*, field_name);
+                const b: FieldT = @field(b_ptr.*, field_name);
+                if (!concreteEqlImpl(FieldT, &a, &b)) return false;
+            }
+            return true;
+        },
+        .@"union" => |un| {
+            const Tag = un.tag_type orelse return false;
+            if (@backingInt(@as(Tag, a_ptr.*)) != @backingInt(@as(Tag, b_ptr.*))) return false;
+            switch (a_ptr.*) {
+                inline else => |a, active_tag| {
+                    const b = @field(b_ptr.*, @tagName(active_tag));
+                    return concreteEqlImpl(@TypeOf(a), &a, &b);
+                },
+            }
+        },
+        else => return std.meta.eql(a_ptr.*, b_ptr.*),
+    }
 }
 
 pub fn SymId(comptime tag: anytype) type {
@@ -1018,6 +1093,58 @@ test "canonicalHash and canonicalEql deterministic value hashing and canonicalVi
     try std.testing.expectEqual(std.math.Order.eq, canonicalOrder(UnderAlignedSliceView, us1, us2));
     try std.testing.expectEqual(std.math.Order.lt, canonicalOrder(UnderAlignedSliceView, us1, us3));
     try std.testing.expectEqual(std.math.Order.gt, canonicalOrder(UnderAlignedSliceView, us3, us1));
+}
+
+test "concreteEql sees every field that a canonicalView hides, at any depth" {
+    const Viewed = struct {
+        shown: u8 = 0,
+        hidden: u8 = 0,
+        pub fn canonicalView(self: *const @This()) u8 {
+            return self.shown;
+        }
+    };
+    const ViewedTag = enum {
+        a,
+        b,
+        pub fn canonicalView(_: *const @This()) u8 {
+            return 0;
+        }
+    };
+    const Outer = struct {
+        tag: ViewedTag = .a,
+        maybe: ?Viewed = null,
+        result: error{Lost}!Viewed = error.Lost,
+        cells: [2]Viewed = @splat(.{}),
+        either: union(ViewedTag) { a: Viewed, b } = .b,
+        name: []const u8 = "",
+        real: f32 = 0,
+        pub fn canonicalView(_: *const @This()) u8 {
+            return 0;
+        }
+    };
+    const base: Outer = .{};
+    const text = "ab";
+    try std.testing.expect(concreteEql(base, base));
+    const full: Outer = .{ .maybe = .{ .hidden = 1 }, .result = .{ .hidden = 1 }, .either = .{ .a = .{ .hidden = 1 } } };
+    try std.testing.expect(concreteEql(full, full));
+    for ([_]Outer{
+        .{ .tag = .b },
+        .{ .maybe = .{} },
+        .{ .result = .{} },
+        .{ .cells = .{ .{}, .{ .hidden = 1 } } },
+        .{ .either = .{ .a = .{} } },
+        .{ .name = text[0..1] },
+        .{ .real = -0.0 },
+    }) |other| {
+        try std.testing.expect(canonicalEql(base, other));
+        try std.testing.expect(!concreteEql(base, other));
+        try std.testing.expect(!concreteEql(other, base));
+    }
+    for ([_]Outer{
+        .{ .maybe = .{ .hidden = 2 }, .result = full.result, .either = full.either },
+        .{ .maybe = full.maybe, .result = .{ .hidden = 2 }, .either = full.either },
+        .{ .maybe = full.maybe, .result = full.result, .either = .{ .a = .{ .hidden = 2 } } },
+    }) |other| try std.testing.expect(!concreteEql(full, other));
 }
 
 test "isCanonicalType rejects raw pointers, unnormalized or volatile slices, cycles, and non-runtime hooks" {

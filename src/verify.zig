@@ -12,7 +12,7 @@ pub const MAX_RUNS: usize = 65_536;
 
 pub const PreconditionError = error{PreconditionFailed};
 pub const BoundsError = error{ InvalidStateBound, InvalidDepthBound, InvalidRunBound, InvalidRunLength };
-pub const Error = auto_shrink.Error || BoundsError;
+pub const Error = auto_shrink.Error || BoundsError || error{UnsoundSymmetry};
 
 const spec_fields = [_][]const u8{
     "name",
@@ -24,6 +24,7 @@ const spec_fields = [_][]const u8{
     "invariants",
     "terminal",
     "allow_deadlock",
+    "sites",
 };
 
 fn containsName(comptime names: []const []const u8, comptime wanted: []const u8) bool {
@@ -129,6 +130,7 @@ pub fn model(comptime spec: anytype) type {
         pub const name: []const u8 = if (@hasField(SpecT, "name")) spec.name else "model";
         pub const action_domain: []const Action = &declared_actions;
         pub const max_actions: usize = action_domain.len;
+        pub const required_sites = if (@hasField(SpecT, "sites")) spec.sites else .{};
 
         pub fn init() State {
             return spec.init;
@@ -158,15 +160,26 @@ pub fn model(comptime spec: anytype) type {
             }
         }
 
-        pub fn actions(state: *const State, out: []Action) []const Action {
+        fn selectActions(state: *const State, out: []Action, enabled: bool) []const Action {
             std.debug.assert(out.len >= max_actions);
             var len: usize = 0;
             for (action_domain) |action| {
-                if (!isEnabled(state, action)) continue;
+                if (isEnabled(state, action) != enabled) continue;
                 out[len] = action;
                 len += 1;
             }
             return out[0..len];
+        }
+
+        pub fn actions(state: *const State, out: []Action) []const Action {
+            return selectActions(state, out, true);
+        }
+
+        pub fn disabledActions(state: *const State, out: []Action) []const Action {
+            if (comptime @hasField(SpecT, "terminal")) {
+                if (spec.terminal(state)) return out[0..0];
+            }
+            return selectActions(state, out, false);
         }
 
         pub fn step(state: *State, action: Action) PreconditionError!void {
@@ -227,6 +240,7 @@ pub fn ModelSut(comptime Model: type) type {
 pub const Outcome = enum {
     verified,
     bound_reached,
+    vacuous,
     failed,
 };
 
@@ -247,6 +261,7 @@ pub fn Report(comptime Model: type) type {
         max_depth_reached: u32 = 0,
         runs: usize = 0,
         failing_seed: ?u64 = null,
+        unreached_site: ?[]const u8 = null,
         counterexample: ?Counterexample = null,
 
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
@@ -259,8 +274,17 @@ pub fn Report(comptime Model: type) type {
             return null;
         }
 
-        pub fn expectNoFailure(self: *const Self) error{CounterexampleFound}!void {
-            if (self.outcome == .failed) return error.CounterexampleFound;
+        pub fn expectNoFailure(self: *const Self) error{ CounterexampleFound, RequiredSiteUnreached }!void {
+            return switch (self.outcome) {
+                .verified, .bound_reached => {},
+                .vacuous => error.RequiredSiteUnreached,
+                .failed => error.CounterexampleFound,
+            };
+        }
+
+        pub fn assertProved(self: *const Self) bfs.ProofError!void {
+            try self.expectNoFailure();
+            if (self.outcome != .verified) return error.ExplorationTruncated;
         }
 
         pub fn writeSummary(self: *const Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -281,6 +305,7 @@ pub fn Report(comptime Model: type) type {
                     try writer.writeByte('\n');
                 },
             }
+            if (self.unreached_site) |site| try writer.print("  unreached required site: {s}\n", .{site});
             if (self.counterexample) |*found| try found.writeSummary(writer);
         }
     };
@@ -308,14 +333,20 @@ pub fn verify(comptime Model: type, allocator: std.mem.Allocator, options: Optio
     defer result.deinit(allocator);
 
     var report: Report(Model) = .{
-        .outcome = if (result.status == .completed) .verified else .bound_reached,
+        .outcome = switch (result.proof()) {
+            .proved => .verified,
+            .bounded => .bound_reached,
+            .vacuous => .vacuous,
+            .refuted => .failed,
+            .unsound => return error.UnsoundSymmetry,
+        },
         .engine = .bfs,
         .explored_states = result.explored_states,
         .explored_transitions = result.explored_transitions,
         .max_depth_reached = result.max_depth_reached,
+        .unreached_site = if (result.proof() == .vacuous) result.unreached_property else null,
     };
     if (Shrinker.signatureOf(result.status, result.failed_invariant)) |signature| {
-        report.outcome = .failed;
         report.counterexample = try Shrinker.shrinkFailure(
             allocator,
             result.counterexample,
@@ -353,6 +384,7 @@ pub fn verifyShadow(
     const steps = try allocator.alloc(trace.TraceStep(Model.Action), options.steps_per_run);
     defer allocator.free(steps);
 
+    var sites: Shrinker.Sites = .{};
     for (0..options.runs) |run| {
         const seed = options.seed +% run;
         var prng = std.Random.SplitMix64.init(seed);
@@ -361,7 +393,7 @@ pub fn verifyShadow(
             const action = Model.action_domain[index];
             step.* = .{ .action = action, .fault_plan = bfs.faultPlanForAction(Model, action) };
         }
-        const walk = try Shrinker.runWalk(steps, shadow_config);
+        const walk = try Shrinker.runWalkObservingSites(steps, shadow_config, &sites);
         const signature: shrink.FailureSignature = walk.signature orelse continue;
         return .{
             .outcome = .failed,
@@ -377,7 +409,13 @@ pub fn verifyShadow(
             ),
         };
     }
-    return .{ .outcome = .bound_reached, .engine = .shadow, .runs = options.runs };
+    const unreached = sites.unreachedSite();
+    return .{
+        .outcome = if (unreached == null) .bound_reached else .vacuous,
+        .engine = .shadow,
+        .runs = options.runs,
+        .unreached_site = unreached,
+    };
 }
 
 pub fn verifyWalks(comptime Model: type, allocator: std.mem.Allocator, options: ShadowOptions) Error!Report(Model) {

@@ -233,6 +233,7 @@ pub const ExitCode = enum(u8) {
     usage = 2,
     counterexample = 3,
     replay_mismatch = 4,
+    vacuous = 5,
 };
 
 const usage_text =
@@ -333,7 +334,7 @@ pub fn runCli(
     try writeElapsed(out, started, host.nowNs());
     const bytes = report.replay_file orelse {
         if (command.out_path) |path| try out.print("no counterexample, so {s} was not written\n", .{path});
-        return .ok;
+        return if (report.outcome == .vacuous) .vacuous else .ok;
     };
     if (command.out_path) |path| {
         try host.writeFile(path, bytes);

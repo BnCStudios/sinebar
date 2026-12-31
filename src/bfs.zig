@@ -14,7 +14,21 @@ pub const BfsStatus = enum {
     unsatisfied_property,
     cost_exceeded,
     positive_cost_cycle,
+    unsound_symmetry,
 };
+
+pub const canonicalize_not_idempotent = "canonicalize_not_idempotent";
+pub const canonicalize_successor_mismatch = "canonicalize_successor_mismatch";
+
+pub const Proof = enum {
+    proved,
+    bounded,
+    vacuous,
+    refuted,
+    unsound,
+};
+
+pub const ProofError = error{ ExplorationTruncated, RequiredSiteUnreached, CounterexampleFound, UnsoundSymmetry };
 
 pub fn BfsConfig(comptime State: type) type {
     return struct {
@@ -43,7 +57,7 @@ fn actionTagType(comptime Action: type) ?type {
     };
 }
 
-fn writeActionLabel(comptime Action: type, writer: *std.Io.Writer, action: Action) std.Io.Writer.Error!void {
+pub fn writeActionLabel(comptime Action: type, writer: *std.Io.Writer, action: Action) std.Io.Writer.Error!void {
     switch (@typeInfo(Action)) {
         .@"enum" => try writer.writeAll(@tagName(action)),
         .@"union" => |un| {
@@ -183,9 +197,11 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
         max_depth_reached: u32,
         invariants_checked: usize = 0,
         transitions_rejected: usize = 0,
+        symmetry_merges: usize = 0,
         action_coverage: ActionCoverage(Action) = .{},
         failed_invariant: ?[]const u8 = null,
         failing_state: ?State = null,
+        merged_state: ?State = null,
         counterexample: []Step = &.{},
         properties_total: usize = 0,
         properties_reached: usize = 0,
@@ -227,6 +243,31 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             return null;
         }
 
+        pub fn proof(self: @This()) Proof {
+            return switch (self.status) {
+                .completed => if (self.properties_reached < self.properties_total)
+                    .vacuous
+                else if (self.symmetry_merges > 0)
+                    .bounded
+                else
+                    .proved,
+                .budget_exhausted, .insufficient_coverage => .bounded,
+                .unsatisfied_property => .vacuous,
+                .safety_violation, .deadlock, .livelock, .rejected_step, .cost_exceeded, .positive_cost_cycle => .refuted,
+                .unsound_symmetry => .unsound,
+            };
+        }
+
+        pub fn assertProved(self: @This()) ProofError!void {
+            return switch (self.proof()) {
+                .proved => {},
+                .bounded => error.ExplorationTruncated,
+                .vacuous => error.RequiredSiteUnreached,
+                .refuted => error.CounterexampleFound,
+                .unsound => error.UnsoundSymmetry,
+            };
+        }
+
         pub fn expectAllPropertiesReached(self: @This()) error{UnsatisfiedProperty}!void {
             if (self.status == .unsatisfied_property or self.properties_reached < self.properties_total) {
                 return error.UnsatisfiedProperty;
@@ -257,6 +298,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
                 },
             );
             if (self.max_cost_reached) |cost| try writer.print(" max_cost_reached={d}", .{cost});
+            if (self.symmetry_merges > 0) try writer.print(" symmetry_merges={d}", .{self.symmetry_merges});
             if (self.properties_total > 0) {
                 try writer.print(" properties={d}/{d}", .{ self.properties_reached, self.properties_total });
             }
@@ -288,6 +330,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             try writer.writeAll("{\"status\":");
             try trace.writeJsonString(writer, @tagName(self.status));
             if (self.max_cost_reached) |cost| try writer.print(",\"max_cost_reached\":{d}", .{cost});
+            if (self.symmetry_merges > 0) try writer.print(",\"symmetry_merges\":{d}", .{self.symmetry_merges});
             try writer.print(
                 ",\"explored_states\":{d},\"explored_transitions\":{d},\"transitions_rejected\":{d},\"invariants_checked\":{d},\"max_depth_reached\":{d},\"failed_invariant\":",
                 .{
@@ -310,7 +353,7 @@ pub fn BfsResult(comptime State: type, comptime Action: type) type {
             }
             try writer.writeAll("],\"counterexample_trace\":");
             const has_counterexample = self.counterexample.len > 0 or switch (self.status) {
-                .safety_violation, .deadlock, .livelock, .rejected_step, .cost_exceeded, .positive_cost_cycle => true,
+                .safety_violation, .deadlock, .livelock, .rejected_step, .cost_exceeded, .positive_cost_cycle, .unsound_symmetry => true,
                 .completed, .budget_exhausted, .insufficient_coverage, .unsatisfied_property => false,
             };
             if (has_counterexample) {
@@ -516,6 +559,55 @@ pub fn validatePropertyDecls(comptime Model: type) void {
             @compileError("bfs: " ++ @typeName(Model) ++ "." ++ decl_name ++ " must return bool");
         }
     }
+}
+
+fn requiredSiteNames(comptime Model: type) []const []const u8 {
+    if (!@hasDecl(Model, "required_sites")) return &.{};
+    return switch (@typeInfo(@TypeOf(Model.required_sites))) {
+        .@"struct" => |info| info.field_names,
+        else => @compileError("bfs: " ++ @typeName(Model) ++ ".required_sites must be a struct literal of named predicates"),
+    };
+}
+
+fn validateRequiredSites(comptime Model: type, comptime Action: type) void {
+    const Predicate = fn (*const Model.State, Action, ?*const Model.State) bool;
+    for (requiredSiteNames(Model)) |name| {
+        if (@TypeOf(@field(Model.required_sites, name)) != Predicate) {
+            @compileError("bfs: " ++ @typeName(Model) ++ ".required_sites." ++ name ++ " must be fn (*const State, Action, ?*const State) bool");
+        }
+    }
+}
+
+fn refusedActions(comptime Model: type, comptime Action: type, state: *const Model.State, buf: []Action) []const Action {
+    if (comptime !@hasDecl(Model, "disabledActions")) return &.{};
+    const refused = Model.disabledActions(state, buf);
+    validateActionsSlice(Action, refused, buf);
+    return refused;
+}
+
+pub fn SiteCoverage(comptime Model: type, comptime Action: type) type {
+    comptime validateRequiredSites(Model, Action);
+    const names = requiredSiteNames(Model);
+    return struct {
+        const Self = @This();
+
+        pub const total: usize = names.len;
+
+        reached: [names.len]bool = @splat(false),
+
+        pub fn observeStep(self: *Self, before: *const Model.State, action: Action, after: ?*const Model.State) void {
+            inline for (names, 0..) |name, idx| {
+                if (@field(Model.required_sites, name)(before, action, after)) self.reached[idx] = true;
+            }
+        }
+
+        pub fn unreachedSite(self: *const Self) ?[]const u8 {
+            inline for (names, 0..) |name, idx| {
+                if (!self.reached[idx]) return name;
+            }
+            return null;
+        }
+    };
 }
 
 pub fn evalModelProperty(
@@ -829,13 +921,47 @@ fn checkPropertyCanonicalInvariance(
     return null;
 }
 
-const CostEdge = struct {
-    from: u32,
-    to: ?u32,
-    weight: u64,
+const CanonicalViolation = struct {
+    status: BfsStatus,
+    name: []const u8,
 };
 
-fn longestCost(allocator: std.mem.Allocator, count: usize, edges: []const CostEdge) !?u128 {
+fn checkCanonicalForm(
+    comptime Model: type,
+    concrete_ptr: *const Model.State,
+    canon_ptr: *const Model.State,
+) ?CanonicalViolation {
+    if (comptime !hasCanonicalize(Model)) return null;
+    if (!hash_mod.canonicalEql(canonicalizeState(Model, canon_ptr.*), canon_ptr.*)) {
+        return .{ .status = .unsound_symmetry, .name = canonicalize_not_idempotent };
+    }
+    const property = checkPropertyCanonicalInvariance(Model, concrete_ptr, canon_ptr) orelse return null;
+    return .{ .status = .safety_violation, .name = property };
+}
+
+pub fn GraphEdge(comptime Action: type) type {
+    return struct {
+        from: u32,
+        to: ?u32,
+        weight: u64 = 0,
+        action: ?Action,
+    };
+}
+
+pub fn StateGraph(comptime State: type, comptime Action: type) type {
+    return struct {
+        states: []State = &.{},
+        edges: []GraphEdge(Action) = &.{},
+
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            allocator.free(self.states);
+            allocator.free(self.edges);
+            self.* = .{};
+        }
+    };
+}
+
+fn longestCost(comptime Action: type, allocator: std.mem.Allocator, count: usize, edges: []const GraphEdge(Action)) !?u128 {
     const costs = try allocator.alloc(u128, count);
     defer allocator.free(costs);
     @memset(costs, 0);
@@ -866,6 +992,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         }
         validateCanonicalize(Model);
         validatePropertyDecls(Model);
+        validateRequiredSites(Model, Action);
         _ = trace.TraceStep(Action);
     }
 
@@ -875,9 +1002,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
     const CorpusEntry = WitnessEntry(Action);
     const ActionTag = actionTagType(Action);
     const action_tag_count: usize = if (ActionTag) |T| @typeInfo(T).@"enum".field_names.len else 0;
-    const property_count = propertyDeclCount(Model);
-    const property_names = propertyDeclNames(Model);
+    const state_property_count = propertyDeclCount(Model);
+    const site_names = requiredSiteNames(Model);
+    const property_count = state_property_count + site_names.len;
+    const property_names = propertyDeclNames(Model) ++ site_names[0..site_names.len].*;
     const has_canonicalize = hasCanonicalize(Model);
+    const can_merge_distinct = has_canonicalize or !hash_mod.isLosslessType(State);
     const StateContext = BfsStateContext(Model);
     const max_actions_per_state: usize = if (@hasDecl(Model, "max_actions")) Model.max_actions else 64;
     const no_parent: u32 = std.math.maxInt(u32);
@@ -950,12 +1080,76 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
         next_edge: u32,
     };
 
+    const Successor = struct {
+        canon: State,
+        digest: u32,
+        terminal: bool,
+        violates: bool,
+        progress: u64,
+
+        fn eql(a: @This(), b: @This()) bool {
+            return a.digest == b.digest and a.terminal == b.terminal and a.violates == b.violates and
+                a.progress == b.progress and hash_mod.canonicalEql(a.canon, b.canon);
+        }
+    };
+
     const VisitedMap = std.ArrayHashMapUnmanaged(VisitedKey, StateNode, VisitedKeyContext, true);
     const StateIndexMap = std.ArrayHashMapUnmanaged(ProgressStateKey, u32, ProgressStateContext, true);
 
     return struct {
         pub const Config = BfsConfig(State);
         pub const Result = BfsResult(State, Action);
+        pub const Graph = StateGraph(State, Action);
+
+        const SymmetryCertifier = struct {
+            compare_progress: bool,
+            pruned: std.ArrayList(Successor) = .empty,
+            kept: std.ArrayList(Successor) = .empty,
+
+            fn deinit(self: *SymmetryCertifier, allocator: std.mem.Allocator) void {
+                self.pruned.deinit(allocator);
+                self.kept.deinit(allocator);
+            }
+
+            fn collect(self: *const SymmetryCertifier, allocator: std.mem.Allocator, state: *const State, out: *std.ArrayList(Successor)) error{OutOfMemory}!void {
+                out.clearRetainingCapacity();
+                var actions_buf: [max_actions_per_state]Action = undefined;
+                const candidates = Model.actions(state, &actions_buf);
+                validateActionsSlice(Action, candidates, &actions_buf);
+                for (candidates) |action| {
+                    var next = state.*;
+                    if (!applyModelStep(Model, &next, action, faultPlanForAction(Model, action))) continue;
+                    const canon = canonicalizeState(Model, next);
+                    try out.append(allocator, .{
+                        .canon = canon,
+                        .digest = StateContext.hash(.{}, canon),
+                        .terminal = isStateTerminal(Model, &next),
+                        .violates = checkStateInvariants(Model, &next) != null or
+                            checkStateTransition(Model, state, &next, action) != null,
+                        .progress = if (self.compare_progress) evalProgressMetric(Model, &next) else 0,
+                    });
+                }
+            }
+
+            fn mayMerge(
+                self: *SymmetryCertifier,
+                allocator: std.mem.Allocator,
+                pruned: *const State,
+                kept: *const State,
+            ) error{OutOfMemory}!bool {
+                try self.collect(allocator, pruned, &self.pruned);
+                try self.collect(allocator, kept, &self.kept);
+                const rest = self.kept.items;
+                if (self.pruned.items.len != rest.len) return false;
+                for (self.pruned.items, 0..) |wanted, matched| {
+                    const found = for (rest[matched..], matched..) |candidate, idx| {
+                        if (wanted.eql(candidate)) break idx;
+                    } else return false;
+                    std.mem.swap(Successor, &rest[matched], &rest[found]);
+                }
+                return true;
+            }
+        };
 
         fn buildPathTo(
             allocator: std.mem.Allocator,
@@ -1306,56 +1500,82 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             return null;
         }
 
-        fn evaluateProperties(
+        const Milestones = struct {
             allocator: std.mem.Allocator,
             witnesses: []Witness,
-            properties_reached: *usize,
+            reached: usize = 0,
             corpus: *std.ArrayList(CorpusEntry),
-            nodes: []const StateNode,
-            state_ptr: *const State,
-            depth: u32,
-            parent_idx: u32,
-            via_action: ?Action,
             record_witnesses: bool,
             record_corpus: bool,
-        ) error{OutOfMemory}!void {
-            if (comptime property_count == 0) return;
-            inline for (property_names, 0..) |decl_name, idx| {
-                if (callModelStateFn(bool, Model, decl_name, state_ptr)) {
-                    if (!witnesses[idx].reached) {
-                        const steps: []Step = if (record_witnesses and depth > 0)
-                            try buildPathTo(allocator, nodes, parent_idx, via_action)
-                        else
-                            &.{};
-                        errdefer if (steps.len > 0) allocator.free(steps);
-                        if (record_corpus) {
-                            const corpus_steps: []Step = if (depth == 0)
-                                &.{}
-                            else if (steps.len > 0)
-                                try allocator.dupe(Step, steps)
-                            else
-                                try buildPathTo(allocator, nodes, parent_idx, via_action);
-                            errdefer if (corpus_steps.len > 0) allocator.free(corpus_steps);
-                            try corpus.append(allocator, .{
-                                .kind = .property,
-                                .label = decl_name,
-                                .steps = corpus_steps,
-                            });
-                        }
-                        witnesses[idx].reached = true;
-                        witnesses[idx].witness_depth = depth;
-                        witnesses[idx].steps = steps;
-                        properties_reached.* += 1;
+
+            fn hit(
+                self: *Milestones,
+                idx: usize,
+                nodes: []const StateNode,
+                depth: u32,
+                parent_idx: u32,
+                via_action: ?Action,
+            ) error{OutOfMemory}!void {
+                const allocator = self.allocator;
+                const witness = &self.witnesses[idx];
+                witness.hit_count += 1;
+                if (witness.reached) return;
+                const steps: []Step = if (self.record_witnesses and depth > 0)
+                    try buildPathTo(allocator, nodes, parent_idx, via_action)
+                else
+                    &.{};
+                errdefer if (steps.len > 0) allocator.free(steps);
+                if (self.record_corpus) {
+                    try appendCorpusWitness(allocator, self.corpus, .property, witness.name, null, nodes, parent_idx, via_action);
+                }
+                witness.reached = true;
+                witness.witness_depth = depth;
+                witness.steps = steps;
+                self.reached += 1;
+            }
+
+            fn observeState(
+                self: *Milestones,
+                nodes: []const StateNode,
+                state_ptr: *const State,
+                depth: u32,
+                parent_idx: u32,
+                via_action: ?Action,
+            ) error{OutOfMemory}!void {
+                inline for (property_names[0..state_property_count], 0..) |decl_name, idx| {
+                    if (callModelStateFn(bool, Model, decl_name, state_ptr)) {
+                        try self.hit(idx, nodes, depth, parent_idx, via_action);
                     }
-                    witnesses[idx].hit_count += 1;
                 }
             }
-        }
+
+            fn observeStep(
+                self: *Milestones,
+                nodes: []const StateNode,
+                before: *const State,
+                before_idx: u32,
+                action: Action,
+                after: ?*const State,
+            ) error{OutOfMemory}!void {
+                inline for (site_names, state_property_count..) |name, idx| {
+                    if (@field(Model.required_sites, name)(before, action, after)) {
+                        try self.hit(idx, nodes, nodes[before_idx].depth + 1, before_idx, action);
+                    }
+                }
+            }
+        };
 
         pub fn check(allocator: std.mem.Allocator, config: Config) error{OutOfMemory}!Result {
+            return explore(allocator, config, null);
+        }
+
+        pub fn checkWithGraph(allocator: std.mem.Allocator, config: Config, graph: *Graph) error{OutOfMemory}!Result {
+            return explore(allocator, config, graph);
+        }
+
+        fn explore(allocator: std.mem.Allocator, config: Config, graph: ?*Graph) error{OutOfMemory}!Result {
             const witnesses = try initWitnesses(allocator);
             errdefer freeWitnesses(allocator, witnesses);
-            var properties_reached: usize = 0;
 
             if (config.max_states == 0) {
                 const zero_unreached = firstUnreachedProperty(witnesses);
@@ -1397,14 +1617,14 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             const init_canon = canonicalizeState(Model, init_state);
-            if (checkPropertyCanonicalInvariance(Model, &init_state, &init_canon)) |prop_name| {
+            if (checkCanonicalForm(Model, &init_state, &init_canon)) |violation| {
                 return .{
-                    .status = .safety_violation,
+                    .status = violation.status,
                     .explored_states = 1,
                     .explored_transitions = 0,
                     .max_depth_reached = 0,
                     .invariants_checked = invariants_checked,
-                    .failed_invariant = prop_name,
+                    .failed_invariant = violation.name,
                     .failing_state = init_state,
                     .counterexample = &.{},
                     .properties_total = property_count,
@@ -1417,24 +1637,23 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var corpus: std.ArrayList(CorpusEntry) = .empty;
             defer freeCorpusList(allocator, &corpus);
 
-            try evaluateProperties(
-                allocator,
-                witnesses,
-                &properties_reached,
-                &corpus,
-                &.{},
-                &init_state,
-                0,
-                no_parent,
-                null,
-                config.record_property_witnesses,
-                config.record_witness_corpus,
-            );
+            var milestones: Milestones = .{
+                .allocator = allocator,
+                .witnesses = witnesses,
+                .corpus = &corpus,
+                .record_witnesses = config.record_property_witnesses,
+                .record_corpus = config.record_witness_corpus,
+            };
+            try milestones.observeState(&.{}, &init_state, 0, no_parent, null);
 
             const stutter_enabled = (comptime hasProgressMetric(Model)) and (config.max_stutter_steps > 0);
 
-            var cost_edges: std.ArrayList(CostEdge) = .empty;
-            defer cost_edges.deinit(allocator);
+            const record_edges = config.max_cost != null or graph != null;
+            var edges: std.ArrayList(GraphEdge(Action)) = .empty;
+            defer edges.deinit(allocator);
+
+            var certifier: SymmetryCertifier = .{ .compare_progress = stutter_enabled };
+            defer certifier.deinit(allocator);
 
             var visited: VisitedMap = .empty;
             defer visited.deinit(allocator);
@@ -1503,6 +1722,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             var action_coverage: ActionCoverage(Action) = .{};
             var max_depth_reached: u32 = 0;
             var had_unexplored_successor = false;
+            var symmetry_merges: usize = 0;
 
             while (queue_head < visited.count()) : (queue_head += 1) {
                 const curr_idx: u32 = @intCast(queue_head);
@@ -1513,11 +1733,18 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     max_depth_reached = curr_meta.depth;
                 }
 
+                var actions_buf: [max_actions_per_state]Action = undefined;
+                if (comptime site_names.len > 0) {
+                    for (refusedActions(Model, Action, &curr_state, &actions_buf)) |action| {
+                        try milestones.observeStep(visited.values(), &curr_state, curr_idx, action, null);
+                    }
+                }
+
                 if (isStateTerminal(Model, &curr_state)) {
+                    if (graph != null) try edges.append(allocator, .{ .from = curr_idx, .to = curr_idx, .action = null });
                     continue;
                 }
 
-                var actions_buf: [max_actions_per_state]Action = undefined;
                 const candidate_actions = Model.actions(&curr_state, &actions_buf);
                 validateActionsSlice(Action, candidate_actions, &actions_buf);
 
@@ -1526,6 +1753,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                     var next_state = curr_state;
                     if (!applyModelStep(Model, &next_state, action, faultPlanForAction(Model, action))) {
                         transitions_rejected += 1;
+                        try milestones.observeStep(visited.values(), &curr_state, curr_idx, action, null);
                         if (comptime ActionTag != null) {
                             if (config.record_witness_corpus) {
                                 const info = actionTagIndexAndName(action);
@@ -1569,31 +1797,33 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .failing_state = next_state,
                             .counterexample = trace_steps,
                             .properties_total = property_count,
-                            .properties_reached = properties_reached,
+                            .properties_reached = milestones.reached,
                             .unreached_property = firstUnreachedProperty(witnesses),
                             .property_witnesses = witnesses,
                             .witness_corpus = owned_corpus,
                         };
                     }
 
+                    try milestones.observeStep(visited.values(), &curr_state, curr_idx, action, &next_state);
+
                     const next_canon = canonicalizeState(Model, next_state);
-                    if (checkPropertyCanonicalInvariance(Model, &next_state, &next_canon)) |prop_name| {
+                    if (checkCanonicalForm(Model, &next_state, &next_canon)) |violation| {
                         const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
                         errdefer if (trace_steps.len > 0) allocator.free(trace_steps);
                         const owned_corpus = try finalizeCorpus(allocator, &corpus, config.record_witness_corpus, config.initial_state != null);
                         return .{
-                            .status = .safety_violation,
+                            .status = violation.status,
                             .explored_states = visited.count(),
                             .explored_transitions = explored_transitions,
                             .max_depth_reached = max_depth_reached,
                             .invariants_checked = invariants_checked,
                             .transitions_rejected = transitions_rejected,
                             .action_coverage = action_coverage,
-                            .failed_invariant = prop_name,
+                            .failed_invariant = violation.name,
                             .failing_state = next_state,
                             .counterexample = trace_steps,
                             .properties_total = property_count,
-                            .properties_reached = properties_reached,
+                            .properties_reached = milestones.reached,
                             .unreached_property = firstUnreachedProperty(witnesses),
                             .property_witnesses = witnesses,
                             .witness_corpus = owned_corpus,
@@ -1652,7 +1882,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                             .failing_state = next_state,
                             .counterexample = trace_steps,
                             .properties_total = property_count,
-                            .properties_reached = properties_reached,
+                            .properties_reached = milestones.reached,
                             .unreached_property = firstUnreachedProperty(witnesses),
                             .property_witnesses = witnesses,
                             .witness_corpus = owned_corpus,
@@ -1695,7 +1925,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                                             .failing_state = cycle.final_state,
                                             .counterexample = cycle.steps,
                                             .properties_total = property_count,
-                                            .properties_reached = properties_reached,
+                                            .properties_reached = milestones.reached,
                                             .unreached_property = firstUnreachedProperty(witnesses),
                                             .property_witnesses = witnesses,
                                             .witness_corpus = owned_corpus,
@@ -1716,7 +1946,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                                             .failing_state = viol.final_state,
                                             .counterexample = viol.steps,
                                             .properties_total = property_count,
-                                            .properties_reached = properties_reached,
+                                            .properties_reached = milestones.reached,
                                             .unreached_property = firstUnreachedProperty(witnesses),
                                             .property_witnesses = witnesses,
                                             .witness_corpus = owned_corpus,
@@ -1745,12 +1975,43 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
 
                     const existing = visited.getIndexContext(next_key, .{});
                     const already_visited = existing != null;
-                    if (config.max_cost != null) {
+                    if (comptime can_merge_distinct) {
+                        if (existing) |kept_idx| merge: {
+                            const kept_state = ConcreteStateAccess.get(visited.keys(), visited.values(), kept_idx);
+                            if (hash_mod.concreteEql(next_state, kept_state)) break :merge;
+                            symmetry_merges += 1;
+                            if (has_canonicalize and !next_is_terminal and !try certifier.mayMerge(allocator, &next_state, &kept_state)) {
+                                const trace_steps = try buildPathTo(allocator, visited.values(), curr_idx, action);
+                                errdefer if (trace_steps.len > 0) allocator.free(trace_steps);
+                                const owned_corpus = try finalizeCorpus(allocator, &corpus, config.record_witness_corpus, config.initial_state != null);
+                                return .{
+                                    .status = .unsound_symmetry,
+                                    .explored_states = visited.count(),
+                                    .explored_transitions = explored_transitions,
+                                    .max_depth_reached = max_depth_reached,
+                                    .invariants_checked = invariants_checked,
+                                    .transitions_rejected = transitions_rejected,
+                                    .action_coverage = action_coverage,
+                                    .failed_invariant = canonicalize_successor_mismatch,
+                                    .failing_state = next_state,
+                                    .merged_state = kept_state,
+                                    .counterexample = trace_steps,
+                                    .properties_total = property_count,
+                                    .properties_reached = milestones.reached,
+                                    .unreached_property = firstUnreachedProperty(witnesses),
+                                    .property_witnesses = witnesses,
+                                    .witness_corpus = owned_corpus,
+                                };
+                            }
+                        }
+                    }
+                    if (record_edges) {
                         const target: ?u32 = if (existing) |idx| @intCast(idx) else if (curr_meta.depth < config.max_depth and visited.count() < config.max_states) @intCast(visited.count()) else null;
-                        try cost_edges.append(allocator, .{
+                        try edges.append(allocator, .{
                             .from = curr_idx,
                             .to = target,
-                            .weight = edgeCost(Model, &curr_state, action, &next_state),
+                            .weight = if (config.max_cost != null) edgeCost(Model, &curr_state, action, &next_state) else 0,
+                            .action = action,
                         });
                     }
                     if (config.record_witness_corpus and
@@ -1790,19 +2051,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         max_depth_reached = next_depth;
                     }
 
-                    try evaluateProperties(
-                        allocator,
-                        witnesses,
-                        &properties_reached,
-                        &corpus,
-                        visited.values(),
-                        &next_state,
-                        next_depth,
-                        curr_idx,
-                        action,
-                        config.record_property_witnesses,
-                        config.record_witness_corpus,
-                    );
+                    try milestones.observeState(visited.values(), &next_state, next_depth, curr_idx, action);
                     if (config.record_witness_corpus) {
                         if (next_is_terminal and !seen_terminal) {
                             seen_terminal = true;
@@ -1872,7 +2121,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                         .failing_state = curr_state,
                         .counterexample = trace_steps,
                         .properties_total = property_count,
-                        .properties_reached = properties_reached,
+                        .properties_reached = milestones.reached,
                         .unreached_property = firstUnreachedProperty(witnesses),
                         .property_witnesses = witnesses,
                         .witness_corpus = owned_corpus,
@@ -1881,7 +2130,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             }
 
             const unreached = firstUnreachedProperty(witnesses);
-            const peak = if (config.max_cost != null) try longestCost(allocator, visited.count(), cost_edges.items) else null;
+            const peak = if (config.max_cost != null) try longestCost(Action, allocator, visited.count(), edges.items) else null;
             const final_status: BfsStatus = if (config.max_cost != null and peak == null)
                 .positive_cost_cycle
             else if (config.max_cost != null and peak.? > config.max_cost.?)
@@ -1895,6 +2144,12 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             else
                 .completed;
 
+            if (graph) |out| {
+                out.states = try allocator.alloc(State, visited.count());
+                for (out.states, 0..) |*slot, idx| slot.* = ConcreteStateAccess.get(visited.keys(), visited.values(), idx);
+                out.edges = try edges.toOwnedSlice(allocator);
+            }
+
             const owned_corpus = try finalizeCorpus(
                 allocator,
                 &corpus,
@@ -1905,6 +2160,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
             return .{
                 .status = final_status,
                 .max_cost_reached = peak,
+                .symmetry_merges = symmetry_merges,
                 .explored_states = visited.count(),
                 .explored_transitions = explored_transitions,
                 .max_depth_reached = max_depth_reached,
@@ -1912,7 +2168,7 @@ pub fn BfsModelChecker(comptime Model: type, comptime Action: type) type {
                 .transitions_rejected = transitions_rejected,
                 .action_coverage = action_coverage,
                 .properties_total = property_count,
-                .properties_reached = properties_reached,
+                .properties_reached = milestones.reached,
                 .unreached_property = unreached,
                 .property_witnesses = witnesses,
                 .witness_corpus = owned_corpus,
@@ -1991,10 +2247,10 @@ fn replayTraceGuarded(
         };
     }
     const init_canon = canonicalizeState(Model, state);
-    if (checkPropertyCanonicalInvariance(Model, &state, &init_canon)) |prop_name| {
+    if (checkCanonicalForm(Model, &state, &init_canon)) |violation| {
         return .{
-            .status = .safety_violation,
-            .failed_invariant = prop_name,
+            .status = violation.status,
+            .failed_invariant = violation.name,
             .failed_step_index = null,
             .final_state = state,
         };
@@ -2035,10 +2291,10 @@ fn replayTraceGuarded(
             };
         }
         const next_canon = canonicalizeState(Model, state);
-        if (checkPropertyCanonicalInvariance(Model, &state, &next_canon)) |prop_name| {
+        if (checkCanonicalForm(Model, &state, &next_canon)) |violation| {
             return .{
-                .status = .safety_violation,
-                .failed_invariant = prop_name,
+                .status = violation.status,
+                .failed_invariant = violation.name,
                 .failed_step_index = idx,
                 .final_state = state,
             };
