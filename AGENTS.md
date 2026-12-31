@@ -40,6 +40,7 @@ Before you push, run `zig fmt --check .`, `test`, and `audit`. The `.githooks/pr
 | Simulated I/O, crashes, network | `src/sim_io.zig`, `src/crash_oracle.zig`, `src/sim_net.zig` |
 | Transport fault layers | `src/layers.zig` |
 | State exploration and hashing | `src/bfs.zig`, `src/hash.zig` |
+| Liveness and fairness | `src/liveness.zig` |
 | Model DSL | `src/verify.zig`, `examples/verify_dsl.zig` |
 | Shadow tests and verdicts | `src/shadow.zig`, `src/shadow_harness.zig` |
 | Shrinking | `src/shrink.zig`, `src/auto_shrink.zig`, `src/schedule.zig` |

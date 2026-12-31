@@ -2,8 +2,6 @@
 
 A Zig testing library for deterministic simulation, state exploration, and failure shrinking.
 
-Instead of chasing flaky bugs across wall-clock timers, random seeds, and `ReleaseFast`-only crashes, Sinebar lets you run your code under controlled faults, explore edge cases systematically, shrink failing traces without losing the original bug, and save failures as versioned binary traces and runnable `.zig` regression tests.
-
 ## What It Gives You
 
 **Inject faults**
@@ -12,7 +10,7 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 * Fail a chosen allocation at a chosen step.
 * Cut stream reads and writes short with `FaultReader` and `FaultWriter`.
 * Run `std.Io` code on virtual time with `SimIo`, and set what the host allows with `HostPolicy`.
-* Check recovery from every write prefix that was never `fsync`ed, then from reordered writes, with `CrashOracle`.
+* Check recovery from unsynced, torn, and reordered writes with `CrashOracle`.
 * Partition, drop, delay, duplicate, and reorder messages with `SimNetwork`.
 * Skew each node's clock with `NodeClockSkew`.
 * Feed hostile floats, integers, and UTF-8 from `poisons`.
@@ -22,8 +20,10 @@ Instead of chasing flaky bugs across wall-clock timers, random seeds, and `Relea
 * Visit reachable states and check `inv_*` invariants with `BfsModelChecker`. The search is exhaustive only when it completes within its depth and state limits.
 * Check each step against the one before it with `checkTransition`.
 * Find deadlocks and livelocks.
-* Prove that milestones happen with `sometimes_*` and `reachable_*` properties.
+* Require milestones with `sometimes_*`, `reachable_*`, and `required_sites`.
+* Reject bounded or vacuous searches with `assertProved`.
 * Merge symmetric states with `Model.canonicalize`.
+* Check `eventually`, `always_eventually`, and `leads_to` under fairness with `LivenessChecker`.
 * Fail a search that stops too shallow by setting `min_depth_reached`.
 * Write a model as states, actions, and invariants with `sinebar.verify.model` ([example](examples/verify_dsl.zig)).
 
@@ -138,7 +138,7 @@ zig build scenario -- --test http1/content-length/wraps --out /tmp/wraps.json
 zig build scenario -- --replay /tmp/wraps.json
 ```
 
-`--test` takes an exact name, and accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes are `0` for no failure or a matching replay, `2` for bad arguments or an unreadable file, `3` for a counterexample, and `4` for a replay that did not match. To get the code directly, run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario`.
+`--test` takes an exact name, and accepts `--seed` (shadow scenarios only) and `--shrink-budget`. Exit codes are `0` for no failure or a matching replay, `2` for bad arguments or an unreadable file, `3` for a counterexample, `4` for a replay that did not match, and `5` for a required site that was never reached. To get the code directly, run `zig build install-scenario` and call `zig-out/bin/sinebar-scenario`.
 
 A replay must reproduce its JSON file byte for byte. In that file, `minimal` means the shrinker finished, not that no shorter trace exists. `not_minimal` means it hit a limit first.
 
@@ -223,9 +223,9 @@ try std.testing.expectEqual(.no_failure, replayed.verdict);
 
 ## Checking cumulative cost
 
-Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the total cost of any path. Each transition costs one unless you define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. A declaration with another signature is ignored. Costs must be deterministic and the same for symmetric states.
+Pass `.max_cost = limit` to `BfsModelChecker(Model, Action).check` to bound the total cost of any path. Each transition costs one unless you define `pub fn transitionCost(before: *const State, action: Action, after: *const State) u64`. Other signatures are ignored. Costs must be deterministic and equal for symmetric states.
 
-A path over the limit returns `.cost_exceeded`. A reachable cycle with positive cost returns `.positive_cost_cycle`. Safety and liveness failures are reported first. A truncated search says nothing about the part it did not explore. The check uses O(V + E) storage and O(VE) worst-case time.
+A path over the limit returns `.cost_exceeded`, and a reachable cycle with positive cost returns `.positive_cost_cycle`. Safety and livelock failures come first. It takes O(V + E) storage and O(VE) time.
 
 ## Checking concurrent histories
 
@@ -237,7 +237,17 @@ var scratch: [history.len]Checker.Frame = undefined;
 const status = Checker.check(initial, &history, &scratch, 100_000);
 ```
 
-Supply completed operations in call order, with one scratch frame each. Each connected overlap group may hold up to 64 operations, even if fewer overlap at any instant. The last argument limits calls to `Spec.step`. On `.linearizable`, each frame's `chosen` field gives the serial order. Only `.not_linearizable` disproves a history, so handle the other statuses separately.
+Supply operations in call order, with one scratch frame each. An overlap group may hold 64 completed operations. The last argument limits step calls. On `.linearizable`, each frame's `chosen` gives the serial order, up to the first `history.len`. Only `.not_linearizable` disproves a history.
+
+* **Lost replies:** Set `response = null` and define `pub fn stepIndeterminate(state: *State, input: Input) bool`. The call may take effect later or never. A history may hold 64.
+* **Program order:** Set `client` to order one client's calls at equal timestamps. After a lost reply, use a new ID.
+
+## Proofs, symmetry, liveness, and power loss
+
+* **Proofs:** `assertProved` needs a complete search that hit every `required_sites` entry, a `fn (*const State, Action, ?*const State) bool` whose last argument is null for a rejected step.
+* **Symmetry:** An unsound `canonicalize` gives `.unsound_symmetry`. It checks one step ahead only, so also run a small model unreduced.
+* **Liveness:** `.violated` has a `prefix` and a repeating `cycle`, empty in a terminal state. `canonicalize` is not allowed.
+* **Power loss:** `atomic_write_bytes` tears one unsynced write per crash state. A failed `fsync` loses its dirty pages even if a retry succeeds; `SimIo.syncs_until_eio` injects one. Sync directories through the handle used to rename.
 
 ## License
 

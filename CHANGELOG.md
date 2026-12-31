@@ -6,8 +6,19 @@ All notable changes to Sinebar are documented in this file.
 
 ### Added
 
+* **Proved or bounded (`src/bfs.zig`, `src/verify.zig`):** `BfsResult.proof()` returns `proved`, `bounded`, `vacuous`, `refuted`, or `unsound`, and `assertProved()` accepts only `proved`. `Model.required_sites`, or `.sites` in the `verify` DSL, names transitions and refusals that a search must hit. The scenario runner exits with `5` when one is missed.
+* **Certified symmetry reduction (`src/bfs.zig`):** Each `Model.canonicalize` result must be idempotent, and two states merge only if their next steps give the same multiset of canonical successors. The check looks one step ahead.
+* **Lost replies (`src/conformance.zig`):** `LinearizabilityChecker` accepts calls with `response = null` when the spec has `stepIndeterminate`, without merging the rest of the history into one partition. `Operation.client` keeps program order at tied timestamps.
+* **Liveness (`src/liveness.zig`):** `LivenessChecker` checks `eventually`, `always_eventually`, and `leads_to` under weak and strong fairness with iterative strongly connected components, and returns a replayable lasso.
+* **Power loss (`src/crash_oracle.zig`, `src/sim_io.zig`):** `atomic_write_bytes` tears unsynced writes inside 512-byte sectors. A failed `fsync` loses its dirty pages even if a retry succeeds. `SimIo` records directory syncs as `dir_fsync` and injects `EIO` with `syncs_until_eio`.
 * **Transport fault layers (`src/layers.zig`):** `Stack` composes `Latency`, `DropPackets`, `Reorder`, `Duplicate`, and `RecordTrace` over `PacketQueue` or your own transport, without heap allocation. Each decision depends only on the root seed, the layer, and the packet, so the same seed and calls give the same trace digest on every platform. A recorded trace converts to a script that reproduces it, and `writeScript` returns `error.TraceIncomplete` when a fault layer sits below the recorder. Nested stacks number their layers and copies apart, reorder releases do not depend on how often you poll, and `stalledError` reports a held packet or copy that the transport refuses.
 * **Fault-schedule minimizer (`src/schedule.zig`):** `minimizeSchedule` shrinks a failing seed and event list to a 1-minimal schedule with the same failure signature, and refuses runs it catches giving a different outcome. The result is one checksummed `sinebar.schedule.v2` line, holding the full failure signature, that `replaySchedule` runs again, reporting `reproduced`, `different_failure`, or `no_failure`. `FaultEvent` covers drops, reorders, delays, and task choices.
+
+### Changed
+
+* **New enum cases:** `BfsStatus.unsound_symmetry`, `verify.Outcome.vacuous`, `scenario.ExitCode.vacuous`, `CrashOpKind.fsync_failed` and `dir_fsync_failed`, and three `LinearizabilityChecker` statuses. Exhaustive switches need them.
+* **Stricter results:** An unsound `canonicalize` now fails. `Report.expectNoFailure` returns `error.RequiredSiteUnreached` when a declared property or site was never reached.
+* **`LinearizabilityChecker`:** `Operation.response` is `?u64`, and `Frame` has different fields.
 
 ## [0.2.0] - 2026-12-25
 
