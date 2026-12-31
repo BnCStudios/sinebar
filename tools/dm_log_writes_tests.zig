@@ -185,7 +185,8 @@ const Harness = struct {
 
     fn run(self: *Harness, args: []const []const u8) !std.process.RunResult {
         const alloc = self.arena.allocator();
-        const argv = try std.mem.concat(alloc, []const u8, &.{ &.{ "bash", "replay.sh" }, args });
+        const start = "PATH=\"$PWD/bin:$PATH\" exec bash replay.sh \"$@\"";
+        const argv = try std.mem.concat(alloc, []const u8, &.{ &.{ "bash", "-c", start, "replay" }, args });
         return std.process.run(alloc, std.testing.io, .{ .argv = argv, .cwd = .{ .dir = self.tmp.dir } });
     }
 
@@ -299,4 +300,127 @@ test "dm-log-writes script refuses unsafe or empty executions" {
     try harness.write("log", try encodeBinary(arena, &.{}));
     try harness.expectRun(&.{ "--execute", "--target", "target", "--check", "true", "log" }, 1, "", "nothing was checked");
     try std.testing.expectEqualStrings("untouched", try harness.read("target"));
+}
+
+const execute_args = [_][]const u8{ "--execute", "--target", "target", "--check", "./check", "log" };
+const blank_target: [4 * sector_size]u8 = @splat('.');
+
+test "dm-log-writes script refuses a symbolic link target" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var harness: Harness = try .init();
+    defer harness.deinit();
+    const arena = harness.arena.allocator();
+    try harness.write("log", try encodeBinary(arena, try parseText(arena, sample_text)));
+    try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+    try harness.write("image", &blank_target);
+    try harness.tmp.dir.symLink(std.testing.io, "image", "target", .{});
+    try harness.expectRun(&execute_args, 1, "", "target is a symbolic link");
+    try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("image"));
+    try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+}
+
+test "dm-log-writes script never writes to the log when the target path is swapped" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_][]const u8{ "ln -s log target", "ln log target" }) |link| {
+        var harness: Harness = try .init();
+        defer harness.deinit();
+        const arena = harness.arena.allocator();
+        const image = try encodeBinary(arena, try parseText(arena, sample_text));
+        const first_point = sample_plan[0..std.mem.indexOf(u8, sample_plan, "point=2").?];
+
+        try harness.write("log", image);
+        try harness.write("target", &blank_target);
+        try harness.write("check", try std.fmt.allocPrint(arena, "#!/usr/bin/env bash\nmv target moved && {s}\n", .{link}));
+        try harness.expectRun(&execute_args, 1, first_point, "target path changed");
+        try std.testing.expectEqualSlices(u8, image, try harness.read("log"));
+
+        try harness.tmp.dir.deleteFile(std.testing.io, "target");
+        try harness.tmp.dir.deleteFile(std.testing.io, "moved");
+        try harness.write("target", &blank_target);
+        try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+        try harness.tmp.dir.createDirPath(std.testing.io, "bin");
+        try harness.write("bin/dd", try std.fmt.allocPrint(arena,
+            \\#!/usr/bin/env bash
+            \\if [[ "$*" == *of=* && ! -e moved ]]; then mv target moved && {s}; fi
+            \\PATH=${{PATH#*:}}
+            \\exec dd "$@"
+            \\
+        , .{link}));
+        try harness.expectRun(&execute_args, 1, first_point, "target path changed");
+        try std.testing.expectEqualSlices(u8, image, try harness.read("log"));
+        try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+        const moved = try harness.read("moved");
+        try std.testing.expectEqual(blank_target.len, moved.len);
+        for ("aab.", 0..) |byte, sector| {
+            try std.testing.expect(std.mem.allEqual(u8, moved[sector * sector_size ..][0..sector_size], byte));
+        }
+    }
+}
+
+test "dm-log-writes script refuses a hard link to the log or to a loop device's image" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var harness: Harness = try .init();
+    defer harness.deinit();
+    const arena = harness.arena.allocator();
+    const image = try encodeBinary(arena, try parseText(arena, sample_text));
+    try harness.write("log", image);
+    try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+    try harness.tmp.dir.hardLink("log", harness.tmp.dir, "target", std.testing.io, .{});
+    try harness.expectRun(&execute_args, 1, "", "log and target are the same or share storage");
+    try std.testing.expectEqualSlices(u8, image, try harness.read("log"));
+
+    try harness.tmp.dir.deleteFile(std.testing.io, "target");
+    try harness.write("disk image", &blank_target);
+    try harness.tmp.dir.hardLink("disk image", harness.tmp.dir, "target", std.testing.io, .{});
+    try harness.tmp.dir.createDirPath(std.testing.io, "bin");
+    for ([_][]const u8{
+        \\#!/usr/bin/env bash
+        \\path="$PWD/disk image"
+        \\printf '/dev/loop-test   %s\n' "${path// /\\x20}"
+        \\
+        ,
+        \\#!/usr/bin/env bash
+        \\read -r dev ino <<< "$(stat -c '%d %i' 'disk image')"
+        \\major=$((dev >> 8 & 0xfff | dev >> 32 & ~0xfff))
+        \\minor=$((dev & 0xff | dev >> 12 & 0xffffff00))
+        \\printf '/dev/loop-test %d:%d %d /moved\\x20(deleted)\n' "$major" "$minor" "$ino"
+        \\
+    }) |losetup| {
+        try harness.write("bin/losetup", losetup);
+        try harness.expectRun(&execute_args, 1, "", "target is attached to a loop device");
+        try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("disk image"));
+    }
+    try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+}
+
+test "dm-log-writes script checks the whole log before it writes to the target" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var harness: Harness = try .init();
+    defer harness.deinit();
+    const arena = harness.arena.allocator();
+    const image = try encodeBinary(arena, try parseText(arena, sample_text));
+    const unknown_flag = try arena.dupe(u8, image);
+    unknown_flag[image.len - 3 * sector_size + 16] |= 32;
+    const write: Entry = .{ .sector = 0, .nr_sectors = 1, .flags = .{ .FUA = true } };
+
+    try harness.write("check", "#!/usr/bin/env bash\ntouch checked\n");
+    try harness.write("target", &blank_target);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "", "a text log holds no data" },
+        .{ image[0..8], "unsupported log version" },
+        .{ image[0..24], "bad sector size" },
+        .{ image[0..sector_size], "entry 0: log is truncated" },
+        .{ image[0 .. image.len - 3 * sector_size], "entry 7: log is truncated" },
+        .{ image[0 .. image.len - 1], "entry 7: log is truncated" },
+        .{ unknown_flag, "entry 7: unknown flags" },
+        .{ try encodeBinary(arena, &.{ write, .{ .sector = 3, .nr_sectors = 2, .flags = .{} } }), "entry 1: write past the end" },
+        .{ try encodeBinary(arena, &.{ write, .{ .sector = 4, .nr_sectors = 1, .flags = .{ .DISCARD = true } } }), "entry 1: write past the end" },
+        .{ try encodeBinary(arena, &.{ write, .{ .sector = std.math.maxInt(u64), .nr_sectors = 1, .flags = .{} } }), "entry 1: sector out of range" },
+        .{ try encodeBinary(arena, &.{.{ .sector = 0, .nr_sectors = 1, .flags = .{} }}), "nothing was checked" },
+    }) |case| {
+        try harness.write("log", case[0]);
+        try harness.expectRun(&execute_args, 1, "", case[1]);
+        try std.testing.expectEqualSlices(u8, &blank_target, try harness.read("target"));
+        try std.testing.expectError(error.FileNotFound, harness.read("checked"));
+    }
 }

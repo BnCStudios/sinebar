@@ -21,6 +21,11 @@ each replay point it runs PROGRAM TARGET ENTRIES KIND, and stops if that fails.
 PROGRAM must not change TARGET. Mounting ext4 or running e2fsck -fy recovers the
 journal, which writes, so do that on a copy or a snapshot.
 
+The whole log is checked before the first write. TARGET must not be a symbolic
+link, must keep its path during the replay, and must not share storage with LOG
+through a hard link or a loop device. It is locked with flock when available.
+Run as root to identify loop devices whose backing file has moved or is hidden.
+
 A replay point includes its own entry. Text logs hold no data, so they cannot be
 executed. Execution needs GNU coreutils and util-linux, plus write access to
 TARGET.
@@ -71,15 +76,114 @@ size_of() {
   if [ -b "$1" ]; then blockdev --getsize64 "$1"; else stat -Lc %s -- "$1"; fi
 }
 
-require_idle_target() {
-  local rows real
-  real=$(realpath -- "$target")
-  if [ -b "$target" ]; then
-    rows=$(lsblk -nrpo NAME,MOUNTPOINT "$target") || die "cannot inspect $target"
-    [[ "$rows" != *$'\n'* && "$rows" != *' '?* ]] || die "target is mounted or in use: $target"
-  elif grep -qsxF -- "$real" /sys/block/loop*/loop/backing_file; then
-    die "target is attached to a loop device: $target"
+pinned_log=/proc/self/fd/8
+pinned_target=/proc/self/fd/9
+
+pin_target() {
+  [ ! -L "$target" ] || die "target is a symbolic link: $target"
+  if [ ! -f "$target" ] && [ ! -b "$target" ]; then die "target is not a file or block device: $target"; fi
+  [ -w "$target" ] || die "cannot write $target"
+  exec 7< "$target"
+  exec 9<> /proc/self/fd/7
+  exec 7<&-
+  require_pinned_target
+  if type -P flock > /dev/null; then
+    flock -w 5 9 || die "cannot lock $target"
   fi
+}
+
+require_pinned_target() {
+  local named pinned
+  named=$(stat -c %d:%i -- "$target" 2> /dev/null) || die "target path changed: $target"
+  pinned=$(stat -Lc %d:%i "$pinned_target")
+  [ "$named" = "$pinned" ] || die "target path changed: $target"
+}
+
+storage_of() {
+  local dev ino major minor parent
+  read -r dev ino major minor <<< "$(stat -Lc '%d %i %t %T' -- "$1")"
+  [ -n "$minor" ] || die "cannot identify $1"
+  if [ ! -b "$1" ]; then
+    printf 'file:%s:%s ' "$dev" "$ino"
+    return
+  fi
+  printf 'block:%d:%d ' "0x$major" "0x$minor"
+  parent=/sys/dev/block/$((0x$major)):$((0x$minor))
+  if [ -e "$parent/partition" ]; then
+    parent=$(cat "$parent/../dev")
+    if [ "${parent%%:*}" = 7 ]; then printf 'block:%s ' "$parent"; fi
+  fi
+}
+
+list_loops() {
+  local rows row name devno ino path major minor backing
+  loop_devices=()
+  loop_backings=()
+  rows=$(losetup --list --noheadings --raw --output NAME,BACK-MAJ:MIN,BACK-INO,BACK-FILE) || die "cannot list loop devices"
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    [[ "$row" =~ ^([^ ]+)\ ([^ ]*)\ ([^ ]*)\ (.*)$ ]] || die "cannot read loop device: $row"
+    name=${BASH_REMATCH[1]}
+    devno=${BASH_REMATCH[2]//\\x20/}
+    ino=${BASH_REMATCH[3]//\\x20/}
+    printf -v path %b "${BASH_REMATCH[4]}"
+    backing=
+    if [ -n "$devno" ] && [ -n "$ino" ]; then
+      major=${devno%:*}
+      minor=${devno#*:}
+      backing="file:$(((major & 0xfff) << 8 | minor & 0xff | (minor & ~0xff) << 12 | (major & ~0xfff) << 32)):$ino "
+    fi
+    if [ -e "$path" ]; then backing+=$(storage_of "$path") || exit 1; fi
+    if [ -b "$name" ]; then name=$(storage_of "$name"); else name="loop:$name "; fi
+    loop_devices+=("$name")
+    loop_backings+=("$backing")
+  done <<< "$rows"
+}
+
+shares_storage() {
+  local id
+  for id in $1; do
+    [[ " $2" != *" $id "* ]] || return 0
+  done
+  return 1
+}
+
+resolve_storage() {
+  local i grew=1
+  storage=$(storage_of "$1") || exit 1
+  while [ "$grew" -eq 1 ]; do
+    grew=0
+    for i in "${!loop_devices[@]}"; do
+      if shares_storage "${loop_devices[i]}" "$storage" && [[ "$storage" != *"${loop_backings[i]}"* ]]; then
+        storage+=" ${loop_backings[i]}"
+        grew=1
+      fi
+    done
+  done
+}
+
+require_idle_target() {
+  local rows i storage
+  if [ -b "$pinned_target" ]; then
+    rows=$(lsblk -nrpo NAME,MOUNTPOINT "$(realpath -- "$pinned_target")") || die "cannot inspect $target"
+    [[ "$rows" != *$'\n'* && "$rows" != *' '?* ]] || die "target is mounted or in use: $target"
+  fi
+  list_loops
+  resolve_storage "$pinned_target"
+  for i in "${!loop_devices[@]}"; do
+    if ! shares_storage "${loop_devices[i]}" "$storage" && shares_storage "${loop_backings[i]}" "$storage"; then
+      die "target is attached to a loop device: $target"
+    fi
+  done
+}
+
+require_separate_log() {
+  local storage log_storage
+  list_loops
+  resolve_storage "$pinned_log"
+  log_storage=$storage
+  resolve_storage "$pinned_target"
+  ! shares_storage "$log_storage" "$storage" || die "log and target are the same or share storage"
 }
 
 is_number() {
@@ -92,32 +196,60 @@ read_fields() {
 }
 
 points=0
-visit_entry() {
-  local index=$1 sector=$2 count=$3 flags=$4 data_at=$5 kind
-  is_number "$sector" && is_number "$count" || die "entry $index: sector out of range"
-  if [ "$execute" -eq 1 ] && [ "$count" -gt 0 ] && ((!(flags & 8))); then
-    ((sector + count <= target_sectors)) || die "entry $index: write past the end of $target"
-    if ((!(flags & 4))); then
-      dd if="$log" of="$target" bs="$sector_size" skip="$data_at" seek="$sector" count="$count" conv=notrunc status=none
-    elif [ -b "$target" ]; then
-      blkdiscard -z -o $((sector * sector_size)) -l $((count * sector_size)) "$target"
-    else
-      fallocate --punch-hole -o $((sector * sector_size)) -l $((count * sector_size)) "$target"
-    fi
-  fi
-  case $((flags & 3)) in
-    0) return 0 ;;
+report_point() {
+  local kind
+  case $(($2 & 3)) in
+    0) return 1 ;;
     1) kind=FLUSH ;;
     2) kind=FUA ;;
     3) kind='FLUSH|FUA' ;;
   esac
   points=$((points + 1))
-  printf 'point=%d entries=%d kind=%s\n' "$points" "$((index + 1))" "$kind"
-  if [ "$execute" -eq 1 ]; then
-    sync -- "$target"
-    "$check" "$target" "$((index + 1))" "$kind" || die "check failed after $((index + 1)) entries"
-    require_idle_target
+  printf 'point=%d entries=%d kind=%s\n' "$points" "$(($1 + 1))" "$kind"
+  point_kind=$kind
+}
+
+plan=()
+planned_points=0
+visit_entry() {
+  local index=$1 sector=$2 count=$3 flags=$4 data_at=$5
+  is_number "$sector" && is_number "$count" || die "entry $index: sector out of range"
+  if [ "$execute" -eq 0 ]; then
+    report_point "$index" "$flags" || return 0
+    return
   fi
+  if ((count > 0 && !(flags & 8) && sector + count > target_sectors)); then
+    die "entry $index: write past the end of $target"
+  fi
+  if ((flags & 3)); then planned_points=$((planned_points + 1)); fi
+  plan+=("$sector $count $flags $data_at")
+}
+
+write_entry() {
+  local sector=$1 count=$2 flags=$3 data_at=$4
+  if ((count == 0 || flags & 8)); then return; fi
+  if ((!(flags & 4))); then
+    dd if="$log" of="$pinned_target" bs="$sector_size" skip="$data_at" seek="$sector" count="$count" conv=notrunc status=none
+  elif [ -b "$pinned_target" ]; then
+    blkdiscard -z -o $((sector * sector_size)) -l $((count * sector_size)) "$pinned_target"
+  else
+    fallocate --punch-hole -o $((sector * sector_size)) -l $((count * sector_size)) "$pinned_target"
+  fi
+}
+
+execute_plan() {
+  local index sector count flags data_at
+  for index in "${!plan[@]}"; do
+    read -r sector count flags data_at <<< "${plan[index]}"
+    write_entry "$sector" "$count" "$flags" "$data_at"
+    report_point "$index" "$flags" || continue
+    sync -- "$pinned_target"
+    require_pinned_target
+    "$check" "$target" "$((index + 1))" "$point_kind" 8<&- 9>&- || die "check failed after $((index + 1)) entries"
+    require_pinned_target
+    require_idle_target
+  done
+  require_pinned_target
 }
 
 parse_flags() {
@@ -165,7 +297,7 @@ replay_binary() {
     *) die "bad sector size: ${sector_size:-none}" ;;
   esac
   log_sectors=$(($(size_of "$log") / sector_size))
-  if [ "$execute" -eq 1 ]; then target_sectors=$(($(size_of "$target") / sector_size)); fi
+  if [ "$execute" -eq 1 ]; then target_sectors=$(($(size_of "$pinned_target") / sector_size)); fi
   for ((index = 0; index < total; index++)); do
     ((at < log_sectors)) || die "entry $index: log is truncated"
     read -r sector count flags _data_len <<< "$(read_fields $((at * sector_size)) 32 u8 | tr '\n' ' ')"
@@ -181,13 +313,11 @@ replay_binary() {
 }
 
 if [ "$execute" -eq 1 ]; then
-  if [ ! -f "$target" ] && [ ! -b "$target" ]; then die "target is not a file or block device: $target"; fi
-  [ -w "$target" ] || die "cannot write $target"
   check=$(type -P -- "$check") || die "check is not an executable program"
-  [ ! "$log" -ef "$target" ] || die "log and target are the same"
-  if [ -b "$log" ] && [ -b "$target" ] && [ "$(stat -Lc %t:%T -- "$log")" = "$(stat -Lc %t:%T -- "$target")" ]; then
-    die "log and target are the same"
-  fi
+  exec 8< "$log"
+  log=$pinned_log
+  pin_target
+  require_separate_log
   require_idle_target
 fi
 
@@ -198,5 +328,8 @@ else
   [ "$execute" -eq 0 ] || die "a text log holds no data to execute"
   replay_text
 fi
-if [ "$execute" -eq 1 ] && [ "$points" -eq 0 ]; then die "log has no replay points, so nothing was checked"; fi
+if [ "$execute" -eq 1 ]; then
+  [ "$planned_points" -gt 0 ] || die "log has no replay points, so nothing was checked"
+  execute_plan
+fi
 printf 'points=%d entries=%d\n' "$points" "$total"
