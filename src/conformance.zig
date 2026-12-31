@@ -1085,22 +1085,32 @@ test "conformance: ConformanceResult writeSummary and writeJson produce valid JS
     try std.testing.expectEqualStrings("inv_ok", parsed.value.object.get("failed_invariant").?.string);
 }
 
+pub const MAX_PARTITION_OPS: usize = 64;
+pub const MAX_INDETERMINATE_OPS: usize = 64;
+
 pub fn LinearizabilityChecker(comptime Spec: type) type {
     return struct {
         pub const Operation = struct {
+            client: ?u64 = null,
             call: u64,
-            response: u64,
+            response: ?u64,
             input: Spec.Input,
             output: Spec.Output,
         };
 
         pub const Frame = struct {
-            start: usize,
-            end: usize,
+            next: usize,
+            completed: u64,
             predecessors: u64,
+            home: usize,
+            member: usize,
+            open_member: usize,
+            partition: usize,
             state: Spec.State,
             done: u64,
             remaining: u64,
+            open_done: u64,
+            open_remaining: u64,
             chosen: usize,
         };
 
@@ -1109,6 +1119,8 @@ pub fn LinearizabilityChecker(comptime Spec: type) type {
             not_linearizable,
             invalid_history,
             partition_too_large,
+            too_many_indeterminate,
+            indeterminate_step_missing,
             insufficient_scratch,
             budget_exhausted,
         };
@@ -1117,60 +1129,162 @@ pub fn LinearizabilityChecker(comptime Spec: type) type {
             return @as(u64, 1) << @intCast(i);
         }
 
-        fn enter(frame: *Frame, state: Spec.State, done: u64) void {
+        fn lowBits(count: usize) u64 {
+            if (count == 0) return 0;
+            return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - count);
+        }
+
+        fn sameClient(a: Operation, b: Operation) bool {
+            const left = a.client orelse return false;
+            return left == (b.client orelse return false);
+        }
+
+        fn mustPrecede(earlier: Operation, later: Operation) bool {
+            const response = earlier.response orelse return false;
+            return response < later.call or (response == later.call and sameClient(earlier, later));
+        }
+
+        fn nextCompleted(history: []const Operation, from: usize) usize {
+            for (history[from..], from..) |op, i| {
+                if (op.response != null) return i;
+            }
+            return history.len;
+        }
+
+        fn predecessorsOf(history: []const Operation, scratch: []const Frame, start: usize, count: usize, idx: usize) u64 {
+            var mask: u64 = 0;
+            for (scratch[start..][0..count], 0..) |slot, rank| {
+                if (slot.member < idx and mustPrecede(history[slot.member], history[idx])) mask |= bit(rank);
+            }
+            return mask;
+        }
+
+        fn prepare(history: []const Operation, scratch: []Frame) ?Status {
+            var open_count: usize = 0;
+            for (history, 0..) |op, i| {
+                if (i > 0 and history[i - 1].call > op.call) return .invalid_history;
+                if (op.response) |response| {
+                    if (op.call > response) return .invalid_history;
+                    continue;
+                }
+                if (comptime !@hasDecl(Spec, "stepIndeterminate")) return .indeterminate_step_missing;
+                if (open_count == MAX_INDETERMINATE_OPS) return .too_many_indeterminate;
+                for (history[i + 1 ..]) |later| {
+                    if (sameClient(op, later)) return .invalid_history;
+                }
+                scratch[open_count].open_member = i;
+                scratch[i].home = history.len;
+                open_count += 1;
+            }
+
+            var homed: usize = 0;
+            var start = nextCompleted(history, 0);
+            while (start < history.len) {
+                var last = history[start].response.?;
+                var end = start;
+                var count: usize = 0;
+                while (end < history.len and history[end].call <= last) : (end += 1) {
+                    const op = history[end];
+                    const response = op.response orelse continue;
+                    if (count == MAX_PARTITION_OPS) return .partition_too_large;
+                    for (scratch[start..][0..count]) |slot| {
+                        const earlier = history[slot.member];
+                        if (sameClient(earlier, op) and earlier.response.? > op.call) return .invalid_history;
+                    }
+                    scratch[start + count].member = end;
+                    count += 1;
+                    last = @max(last, response);
+                }
+                scratch[start].completed = lowBits(count);
+                scratch[start].next = nextCompleted(history, end);
+                for (scratch[start..][0..count]) |slot| {
+                    scratch[slot.member].predecessors = predecessorsOf(history, scratch, start, count, slot.member);
+                }
+                while (homed < open_count and scratch[homed].open_member < end) : (homed += 1) {
+                    const idx = scratch[homed].open_member;
+                    scratch[idx].home = start;
+                    scratch[idx].predecessors = predecessorsOf(history, scratch, start, count, idx);
+                }
+                start = scratch[start].next;
+            }
+            return null;
+        }
+
+        fn enter(scratch: []Frame, depth: usize, partition: usize, state: Spec.State, done: u64, open_done: u64, open_all: u64) void {
+            const frame = &scratch[depth];
+            frame.partition = partition;
             frame.state = state;
             frame.done = done;
-            frame.remaining = (@as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - (frame.end - frame.start)))) & ~done;
+            frame.remaining = scratch[partition].completed & ~done;
+            frame.open_done = open_done;
+            frame.open_remaining = open_all & ~open_done;
+        }
+
+        fn openIsReady(scratch: []const Frame, frame: *const Frame, idx: usize) bool {
+            if (scratch[idx].home != frame.partition) return scratch[idx].home < frame.partition;
+            return scratch[idx].predecessors & ~frame.done == 0;
+        }
+
+        fn stepOpen(state: *Spec.State, input: Spec.Input) bool {
+            if (comptime !@hasDecl(Spec, "stepIndeterminate")) return false;
+            return Spec.stepIndeterminate(state, input);
         }
 
         pub fn check(initial: Spec.State, history: []const Operation, scratch: []Frame, max_attempts: usize) Status {
             if (history.len == 0) return .linearizable;
             if (scratch.len < history.len) return .insufficient_scratch;
-            for (history, 0..) |op, i| {
-                if (op.call > op.response or (i > 0 and history[i - 1].call > op.call)) return .invalid_history;
+            if (prepare(history, scratch)) |status| return status;
+
+            const first = nextCompleted(history, 0);
+            if (first == history.len) {
+                scratch[0].chosen = history.len;
+                return .linearizable;
             }
-            var start: usize = 0;
-            while (start < history.len) {
-                var end = start + 1;
-                var last = history[start].response;
-                while (end < history.len and history[end].call <= last) : (end += 1) {
-                    last = @max(last, history[end].response);
-                }
-                if (end - start > 64) return .partition_too_large;
-                for (scratch[start..end], history[start..end]) |*frame, op| {
-                    frame.start = start;
-                    frame.end = end;
-                    frame.predecessors = 0;
-                    for (history[start..end], 0..) |other, j| {
-                        if (other.response < op.call) frame.predecessors |= bit(j);
-                    }
-                }
-                start = end;
-            }
+            var open_count: usize = 0;
+            for (history) |op| open_count += @intFromBool(op.response == null);
+            const open_all = lowBits(open_count);
+
             var depth: usize = 0;
             var attempts: usize = 0;
-            enter(&scratch[0], initial, 0);
+            enter(scratch, 0, first, initial, 0, 0, open_all);
             while (true) {
                 const frame = &scratch[depth];
-                if (frame.remaining == 0) {
+                if (frame.remaining == 0 and frame.open_remaining == 0) {
                     if (depth == 0) return .not_linearizable;
                     depth -= 1;
                     continue;
                 }
-                const offset = @ctz(frame.remaining);
-                const mask = bit(offset);
-                frame.remaining &= ~mask;
-                const idx = frame.start + offset;
-                if (scratch[idx].predecessors & ~frame.done != 0) continue;
+                const is_open = frame.remaining == 0;
+                const candidates = if (is_open) &frame.open_remaining else &frame.remaining;
+                const rank = @ctz(candidates.*);
+                const mask = bit(rank);
+                candidates.* &= ~mask;
+                const idx = if (is_open) scratch[rank].open_member else scratch[frame.partition + rank].member;
+                const ready = if (is_open)
+                    openIsReady(scratch, frame, idx)
+                else
+                    scratch[idx].predecessors & ~frame.done == 0;
+                if (!ready) continue;
                 if (attempts == max_attempts) return .budget_exhausted;
                 attempts += 1;
                 const op = history[idx];
                 var next = frame.state;
-                if (!Spec.step(&next, op.input, op.output)) continue;
+                if (!(if (is_open) stepOpen(&next, op.input) else Spec.step(&next, op.input, op.output))) continue;
                 frame.chosen = idx;
                 depth += 1;
-                if (depth == history.len) return .linearizable;
-                enter(&scratch[depth], next, if (depth == frame.end) 0 else frame.done | mask);
+
+                var partition = frame.partition;
+                var done = if (is_open) frame.done else frame.done | mask;
+                const open_done = if (is_open) frame.open_done | mask else frame.open_done;
+                if (done == scratch[partition].completed) {
+                    partition = scratch[partition].next;
+                    done = 0;
+                }
+                if (partition == history.len) {
+                    if (depth < history.len) scratch[depth].chosen = history.len;
+                    return .linearizable;
+                }
+                enter(scratch, depth, partition, next, done, open_done, open_all);
             }
         }
     };
@@ -1242,4 +1356,251 @@ test "a bridging operation cannot erase precedence within a partition" {
     try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &ops, &frames, 24));
     ops[2].call = 0;
     try std.testing.expectEqual(Checker.Status.invalid_history, Checker.check(0, &ops, &frames, 24));
+}
+
+const RegisterSpec = struct {
+    pub const State = u8;
+    pub const Input = ?u8;
+    pub const Output = u8;
+
+    pub fn step(state: *State, write: Input, observed: Output) bool {
+        if (write) |value| state.* = value;
+        return state.* == observed;
+    }
+
+    pub fn stepIndeterminate(state: *State, write: Input) bool {
+        if (write) |value| state.* = value;
+        return true;
+    }
+};
+
+const CounterSpec = struct {
+    pub const State = u8;
+    pub const Input = enum { add, read };
+    pub const Output = u8;
+
+    pub fn step(state: *State, input: Input, observed: Output) bool {
+        if (input == .add) state.* += 1;
+        return state.* == observed;
+    }
+
+    pub fn stepIndeterminate(state: *State, input: Input) bool {
+        if (input == .add) state.* += 1;
+        return true;
+    }
+};
+
+test "linearizability: a lost reply may take effect late or never, but not before its call" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    var frames: [4]Checker.Frame = undefined;
+    const lost: Checker.Operation = .{ .client = 1, .call = 2, .response = null, .input = 7, .output = 0 };
+
+    const late = [_]Checker.Operation{
+        .{ .client = 2, .call = 0, .response = 1, .input = null, .output = 0 },
+        lost,
+        .{ .client = 2, .call = 3, .response = 4, .input = null, .output = 0 },
+        .{ .client = 2, .call = 9, .response = 10, .input = null, .output = 7 },
+    };
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &late, &frames, 64));
+    for ([_]usize{ 0, 2, 1, 3 }, frames) |expected, frame| try std.testing.expectEqual(expected, frame.chosen);
+
+    var never = late;
+    never[3].output = 0;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &never, &frames, 64));
+    try std.testing.expectEqual(never.len, frames[3].chosen);
+
+    var early = late;
+    early[0].output = 7;
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &early, &frames, 64));
+
+    const undone = [_]Checker.Operation{
+        lost,
+        .{ .call = 3, .response = 4, .input = null, .output = 7 },
+        .{ .call = 5, .response = 6, .input = null, .output = 0 },
+    };
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &undone, &frames, 64));
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, undone[0..1], &frames, 0));
+    try std.testing.expectEqual(undone[0..1].len, frames[0].chosen);
+}
+
+test "linearizability planted bug: a retried increment that applies twice is caught" {
+    const Checker = LinearizabilityChecker(CounterSpec);
+    var frames: [3]Checker.Frame = undefined;
+    var history = [_]Checker.Operation{
+        .{ .client = 1, .call = 0, .response = null, .input = .add, .output = 0 },
+        .{ .client = 2, .call = 1, .response = 2, .input = .read, .output = 1 },
+        .{ .client = 2, .call = 3, .response = 4, .input = .read, .output = 1 },
+    };
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 64));
+    history[2].output = 2;
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &history, &frames, 64));
+}
+
+test "linearizability planted bug: a stale read at a tied timestamp violates client program order" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    var frames: [2]Checker.Frame = undefined;
+    var history = [_]Checker.Operation{
+        .{ .client = 1, .call = 0, .response = 5, .input = 1, .output = 1 },
+        .{ .client = 1, .call = 5, .response = 9, .input = null, .output = 0 },
+    };
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &history, &frames, 64));
+    history[1].client = 2;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 64));
+    history[1].client = null;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 64));
+
+    var instant = [_]Checker.Operation{
+        .{ .client = 1, .call = 3, .response = 3, .input = 1, .output = 1 },
+        .{ .client = 1, .call = 3, .response = 3, .input = null, .output = 0 },
+    };
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &instant, &frames, 64));
+
+    const crashed_after_tie = [_]Checker.Operation{
+        .{ .client = 2, .call = 0, .response = 9, .input = null, .output = 1 },
+        .{ .client = 1, .call = 1, .response = 3, .input = 1, .output = 1 },
+        .{ .client = 1, .call = 3, .response = null, .input = 2, .output = 0 },
+        .{ .client = 3, .call = 8, .response = 9, .input = null, .output = 1 },
+        .{ .client = 3, .call = 10, .response = 11, .input = null, .output = 1 },
+    };
+    var tie_frames: [5]Checker.Frame = undefined;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &crashed_after_tie, &tie_frames, 256));
+    var resurrected = crashed_after_tie;
+    resurrected[0].output = 2;
+    resurrected[3].output = 1;
+    resurrected[4].output = 1;
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &resurrected, &tie_frames, 256));
+}
+
+test "linearizability rejects overlapping calls from one client and calls after its crash" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    var frames: [2]Checker.Frame = undefined;
+    var history = [_]Checker.Operation{
+        .{ .client = 1, .call = 0, .response = 5, .input = 1, .output = 1 },
+        .{ .client = 1, .call = 4, .response = 9, .input = null, .output = 1 },
+    };
+    try std.testing.expectEqual(Checker.Status.invalid_history, Checker.check(0, &history, &frames, 64));
+    history[0].response = null;
+    history[1].call = 40;
+    history[1].response = 41;
+    try std.testing.expectEqual(Checker.Status.invalid_history, Checker.check(0, &history, &frames, 64));
+    history[1].client = 2;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 64));
+}
+
+test "linearizability: one lost reply does not merge the rest of a long history into one partition" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    var history: [200]Checker.Operation = undefined;
+    history[0] = .{ .client = 1, .call = 0, .response = null, .input = 9, .output = 0 };
+    for (history[1..], 1..) |*op, i| {
+        op.* = .{ .client = 2, .call = i * 2, .response = i * 2 + 1, .input = null, .output = if (i < 150) 0 else 9 };
+    }
+    var frames: [200]Checker.Frame = undefined;
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 1_000));
+    try std.testing.expectEqual(@as(usize, 0), frames[149].chosen);
+    history[199].output = 0;
+    try std.testing.expectEqual(Checker.Status.not_linearizable, Checker.check(0, &history, &frames, 100_000));
+}
+
+test "linearizability bounds indeterminate calls and names a spec that cannot apply them" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    var history: [MAX_INDETERMINATE_OPS + 1]Checker.Operation = @splat(.{ .call = 0, .response = null, .input = 1, .output = 0 });
+    var frames: [MAX_INDETERMINATE_OPS + 1]Checker.Frame = undefined;
+    try std.testing.expectEqual(Checker.Status.too_many_indeterminate, Checker.check(0, &history, &frames, 8));
+    history[MAX_INDETERMINATE_OPS] = .{ .call = 1, .response = 2, .input = null, .output = 1 };
+    try std.testing.expectEqual(Checker.Status.linearizable, Checker.check(0, &history, &frames, 8));
+
+    const Strict = LinearizabilityChecker(struct {
+        pub const State = u8;
+        pub const Input = void;
+        pub const Output = void;
+        pub fn step(_: *State, _: Input, _: Output) bool {
+            return true;
+        }
+    });
+    var strict_frames: [1]Strict.Frame = undefined;
+    const pending = [_]Strict.Operation{.{ .call = 0, .response = null, .input = {}, .output = {} }};
+    try std.testing.expectEqual(Strict.Status.indeterminate_step_missing, Strict.check(0, &pending, &strict_frames, 8));
+}
+
+test "linearizability agrees with brute force over random histories with lost replies" {
+    const Checker = LinearizabilityChecker(RegisterSpec);
+    const Reference = struct {
+        fn accepts(history: []const Checker.Operation, order: []const usize) bool {
+            var state: u8 = 0;
+            for (order, 0..) |idx, position| {
+                const op = history[idx];
+                for (order[position + 1 ..]) |later| {
+                    const other = history[later];
+                    const response = other.response orelse continue;
+                    if (response < op.call) return false;
+                    if (response == op.call and other.client.? == op.client.? and later < idx) return false;
+                }
+                const ok = if (op.response == null) RegisterSpec.stepIndeterminate(&state, op.input) else RegisterSpec.step(&state, op.input, op.output);
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        fn linearizable(history: []const Checker.Operation) bool {
+            const codes = std.math.powi(usize, history.len + 1, history.len) catch unreachable;
+            next_code: for (0..codes) |code| {
+                var order: [4]usize = undefined;
+                var len: usize = 0;
+                var used: u8 = 0;
+                var rest = code;
+                for (history) |_| {
+                    const digit = rest % (history.len + 1);
+                    rest /= history.len + 1;
+                    if (digit == history.len) continue;
+                    const mask = @as(u8, 1) << @intCast(digit);
+                    if (used & mask != 0) continue :next_code;
+                    used |= mask;
+                    order[len] = digit;
+                    len += 1;
+                }
+                for (history, 0..) |op, i| {
+                    if (op.response != null and used & (@as(u8, 1) << @intCast(i)) == 0) continue :next_code;
+                }
+                if (accepts(history, order[0..len])) return true;
+            }
+            return false;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x11e4);
+    const random = prng.random();
+    var verdicts: [2]usize = @splat(0);
+    for (0..4_000) |_| {
+        var history: [4]Checker.Operation = undefined;
+        var client_free: [3]?u64 = @splat(0);
+        var now: u64 = 0;
+        var len: usize = 0;
+        while (len < history.len) {
+            now += random.uintLessThan(u64, 2);
+            const client = random.uintLessThan(usize, client_free.len);
+            const free_at = client_free[client] orelse {
+                now += 1;
+                if (std.mem.allEqual(?u64, &client_free, null)) break;
+                continue;
+            };
+            if (free_at > now) continue;
+            const response: ?u64 = if (random.uintLessThan(u8, 4) == 0) null else now + random.uintLessThan(u64, 4);
+            client_free[client] = response;
+            const write: ?u8 = if (random.boolean()) random.uintLessThan(u8, 3) else null;
+            history[len] = .{
+                .client = client,
+                .call = now,
+                .response = response,
+                .input = write,
+                .output = write orelse random.uintLessThan(u8, 3),
+            };
+            len += 1;
+        }
+        var frames: [4]Checker.Frame = undefined;
+        const expected = Reference.linearizable(history[0..len]);
+        verdicts[@intFromBool(expected)] += 1;
+        const wanted: Checker.Status = if (expected) .linearizable else .not_linearizable;
+        try std.testing.expectEqual(wanted, Checker.check(0, history[0..len], &frames, 100_000));
+    }
+    try std.testing.expect(verdicts[0] > 500 and verdicts[1] > 500);
 }
